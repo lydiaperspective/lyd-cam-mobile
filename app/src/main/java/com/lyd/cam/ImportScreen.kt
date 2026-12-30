@@ -78,9 +78,14 @@ private fun sourceThumbnail(activity:MainActivity, file:ImportCandidate, limit:I
 @Composable private fun SourcePreview(activity:MainActivity,source:ImportCandidate,cache:LruCache<String,Bitmap>,modifier:Modifier,large:Boolean=false) {
     val limit=if(large)1200 else 200
     val key="${source.uri}:${source.modified}:${source.bytes}:$limit"
-    val bitmap by produceState(cache.get(key),key){
-        if(value==null) value=withContext(Dispatchers.IO){
-            sourceThumbnail(activity,source,limit)?.also{cache.put(key,it)}
+    // Reset the displayed thumbnail when its source, metadata or preview size changes.
+    // The keyed effect is cancelled when the preview is replaced or leaves composition.
+    var bitmap by remember(key,cache){mutableStateOf<Bitmap?>(cache.get(key))}
+    LaunchedEffect(key,cache){
+        if(bitmap==null){
+            bitmap=withContext(Dispatchers.IO){
+                sourceThumbnail(activity,source,limit)?.also{cache.put(key,it)}
+            }
         }
     }
     Box(modifier.background(MaterialTheme.colorScheme.surfaceVariant),contentAlignment=Alignment.Center){
