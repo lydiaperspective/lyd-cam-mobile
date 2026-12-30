@@ -204,7 +204,7 @@ your own runner and publish a signed release to a writable Forgejo repository.
 4. On the Android device, open Obtainium → **Add App**, enter the repository
    URL:
 
-   **[https://forgejo.taild6fd2b.ts.net/lydiaperspective/lyd-cam-mobile](https://forgejo.taild6fd2b.ts.net/lydiaperspective/lyd-cam-mobile)**
+   **[https://forgejo.taild6fd2b.ts.net/lydia/lyd-cam-mobile](https://forgejo.taild6fd2b.ts.net/lydia/lyd-cam-mobile)**
 
    In **Override Source**, select **ForgeJo (Codeberg)**. This Forgejo instance
    is accessible through Tailscale; connect your device to the authorized tailnet.
