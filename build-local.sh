@@ -90,7 +90,8 @@ if (( ${#packages[@]} > 0 )); then
     if [[ -z "$sdkmanager" ]]; then
         # Pinned Google Android command-line tools rev 19.0, verified before extraction.
         tools_zip=commandlinetools-linux-13114758_latest.zip
-        tools_sha256=7ec965280a073311c339e571cd5de778b9975026cfbe79f2b1dcb1e15317ee
+        tools_sha256=7ec965280a073311c339e571cd5de778b9975026cfcbe79f2b1cdcb1e15317ee
+        [[ "$tools_sha256" =~ ^[0-9a-f]{64}$ ]] || die "Invalid pinned SDK checksum."
         printf '\nAndroid SDK tools are missing. Review the Android SDK terms at:\n'
         printf 'https://developer.android.com/studio#command-tools\n'
         read -r -p 'Download the official Android SDK tools? [y/N] ' answer
