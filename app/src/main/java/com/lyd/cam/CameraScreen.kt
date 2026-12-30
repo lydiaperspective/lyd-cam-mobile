@@ -12,6 +12,7 @@ import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.hardware.usb.UsbManager
 import android.view.Surface
+import android.view.MotionEvent
 import android.view.TextureView
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -33,15 +34,19 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import kotlin.math.max
+import kotlinx.coroutines.delay
 
 @Composable fun Started(): Boolean {
     val owner=LocalLifecycleOwner.current
@@ -82,6 +87,23 @@ import kotlin.math.max
     var grid by remember {mutableStateOf(prefs.getBoolean("grid",false))}
     var audio by remember {mutableStateOf(prefs.getBoolean("audio",true))}
     var restart by remember {mutableIntStateOf(0)}
+    val flashCapabilities=remember(source?.id,mode){source?.let{catalog.flashCapabilities(it,mode)}?:FlashCapabilities()}
+    var flashChoice by remember(source?.id,mode){mutableStateOf(FlashMode.OFF)}
+    var showFlash by remember{mutableStateOf(false)}
+    var focusCapabilities by remember(source?.id,mode){mutableStateOf(FocusCapabilities())}
+    var autoFocus by remember(source?.id,mode){mutableStateOf(true)}
+    var focusValue by remember(source?.id,mode){mutableFloatStateOf(0f)}
+    var focusPoint by remember{mutableStateOf<Offset?>(null)}
+    var focusFeedback by remember{mutableStateOf(FocusFeedback.IDLE)}
+    var tapSerial by remember{mutableIntStateOf(0)}
+    LaunchedEffect(tapSerial){if(focusPoint!=null){delay(2000);focusPoint=null}}
+    val receiveFocus:(FocusCapabilities)->Unit={ capabilities ->
+        focusCapabilities=capabilities;autoFocus=capabilities.auto;focusValue=capabilities.initialFraction
+        focusPoint=null;focusFeedback=FocusFeedback.IDLE
+    }
+    fun setManual(value:Float){focusValue=value;autoFocus=false;focusPoint=null;engine?.setFocus(false,value)}
+    fun chooseAf(){autoFocus=true;focusPoint=null;engine?.setFocus(true,focusValue)}
+
     val micPermission=rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()){granted -> engine?.shutter(granted)}
     LaunchedEffect(Unit){if(!permitted) permission.launch(Manifest.permission.CAMERA)}
     DisposableEffect(context,catalog,permitted) {
@@ -100,7 +122,7 @@ import kotlin.math.max
             key(source.id,mode,phoneSelected,usbRequested,restart) {
                 var localEngine by remember {mutableStateOf<CaptureEngine?>(null)}
                 DisposableEffect(Unit) {
-                    ready=false;busy=false;recording=false;status="Opening camera…"
+                    ready=false;busy=false;recording=false;focusPoint=null;flashChoice=FlashMode.OFF;status="Opening camera…"
                     onDispose {localEngine?.close(); if(engine===localEngine) engine=null}
                 }
                 AndroidView(factory={c ->
@@ -126,14 +148,35 @@ import kotlin.math.max
                                 if(front) postScale(-1f,1f,w/2,h/2)
                             })
                         }
+                        contentDescription="Camera viewfinder"
+                        setOnTouchListener { _,event ->
+                            val canTap=ready && !busy && autoFocus && focusCapabilities.tap
+                            if(!canTap) false
+                            else when(event.actionMasked) {
+                                MotionEvent.ACTION_DOWN -> true
+                                MotionEvent.ACTION_UP -> {
+                                    val matrix=getTransform(Matrix())
+                                    val inverse=Matrix()
+                                    val xy=floatArrayOf(event.x,event.y)
+                                    if(matrix.invert(inverse) && width>0 && height>0) {
+                                        inverse.mapPoints(xy)
+                                        if(localEngine?.tapFocus((xy[0]/width).coerceIn(0f,1f),(xy[1]/height).coerceIn(0f,1f))==true){
+                                            focusPoint=Offset(event.x,event.y);focusFeedback=FocusFeedback.SEARCHING;tapSerial++
+                                        }
+                                    }
+                                    performClick();true
+                                }
+                                else -> true
+                            }
+                        }
                         surfaceTextureListener=object:TextureView.SurfaceTextureListener {
                             override fun onSurfaceTextureAvailable(t:SurfaceTexture,w:Int,h:Int) {
                                 runCatching {
                                     val next=if(source.usb!=null) UvcEngine(c,store,source.usb,t,mode,usbRequested,
                                         { list,chosen ->usbOptions=list;usbActual=chosen;dimensions=chosen.size;transform() },
-                                        {status=it},{ready=it},{busy=it},{recording=it})
+                                        {status=it},{ready=it},{busy=it},{recording=it},receiveFocus)
                                     else CameraEngine(c,store,catalog,source,mode,requireNotNull(phoneSelected),t,
-                                        {display?.rotation ?: Surface.ROTATION_0},{status=it},{ready=it},{busy=it},{recording=it}).also {dimensions=it.previewSize;transform()}
+                                        {display?.rotation ?: Surface.ROTATION_0},{status=it},{ready=it},{busy=it},{recording=it},receiveFocus,{focusFeedback=it}).also {dimensions=it.previewSize;transform()}
                                     localEngine=next;engine=next
                                 }.onFailure {status=it.message ?: "Unable to open camera"}
                             }
@@ -158,6 +201,13 @@ import kotlin.math.max
                 drawLine(Color.White.copy(alpha=.32f),Offset(0f,size.height*i/3),Offset(size.width,size.height*i/3))
             }
         }
+        focusPoint?.let { point ->
+            Canvas(Modifier.fillMaxSize()){
+                val side=64.dp.toPx()
+                val color=when(focusFeedback){FocusFeedback.FOCUSED->Color(0xFFBDEBDE);FocusFeedback.FAILED->Color(0xFFFF6868);else->Color.White}
+                drawRoundRect(color=color,topLeft=Offset(point.x-side/2,point.y-side/2),size=Size(side,side),cornerRadius=CornerRadius(9.dp.toPx()),style=Stroke(2.dp.toPx()))
+            }
+        }
         Row(Modifier.fillMaxWidth().align(Alignment.TopCenter).safeDrawingPadding().padding(14.dp),
             horizontalArrangement=Arrangement.SpaceBetween,verticalAlignment=Alignment.CenterVertically) {
             OverlayButton(Icons.Default.Cameraswitch,"Camera source",!busy&&!recording){panel="camera"}
@@ -167,10 +217,50 @@ import kotlin.math.max
                     Icon(Icons.Default.ExpandMore,"Capture options",tint=Color.White)
                 }
             }
+            if(flashCapabilities.available) {
+                Box{
+                    OverlayButton(when(flashChoice){FlashMode.OFF->Icons.Default.FlashOff;FlashMode.AUTO->Icons.Default.FlashAuto;FlashMode.ON->Icons.Default.FlashOn},
+                        "Flash: ${flashChoice.label}",ready&&!busy){showFlash=true}
+                    DropdownMenu(expanded=showFlash,onDismissRequest={showFlash=false}){
+                        FlashMode.entries.forEach{f->
+                            DropdownMenuItem(text={Column{
+                                Text(f.label)
+                                if(f==FlashMode.ON)Text("Continuous torch",style=MaterialTheme.typography.labelSmall)
+                                if(f==FlashMode.AUTO&&mode==CaptureMode.VIDEO)Text("Assess light when recording starts",style=MaterialTheme.typography.labelSmall)
+                            }},enabled=f!=FlashMode.AUTO||flashCapabilities.automatic,leadingIcon={
+                                Icon(when(f){FlashMode.OFF->Icons.Default.FlashOff;FlashMode.AUTO->Icons.Default.FlashAuto;FlashMode.ON->Icons.Default.FlashOn},null)
+                            },trailingIcon=if(flashChoice==f){{Icon(Icons.Default.Check,"Selected")}}else null,onClick={
+                                flashChoice=f;engine?.setFlash(f);showFlash=false
+                            })
+                        }
+                    }
+                }
+            }
             OverlayButton(Icons.Default.Settings,"Settings",!busy&&!recording,openSettings)
         }
         Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth().safeDrawingPadding().padding(horizontal=14.dp,vertical=12.dp),
             horizontalAlignment=Alignment.CenterHorizontally) {
+            if(ready && (focusCapabilities.auto||focusCapabilities.manual)) {
+                Surface(color=Color.Black.copy(.58f),shape=RoundedCornerShape(22.dp)) {
+                    Column(Modifier.padding(horizontal=12.dp,vertical=3.dp),horizontalAlignment=Alignment.CenterHorizontally){
+                        Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(6.dp)){
+                            Icon(Icons.Default.CenterFocusStrong,"Focus",tint=Color.White,modifier=Modifier.size(21.dp))
+                            FilterChip(selected=autoFocus,enabled=focusCapabilities.auto&&!busy,onClick=::chooseAf,label={Text("AF")})
+                            FilterChip(selected=!autoFocus,enabled=focusCapabilities.manual&&!busy,onClick={setManual(focusValue)},label={Text("MF")})
+                            if(autoFocus)Text(if(focusCapabilities.tap)"Tap to focus" else "Auto focus",color=Color.White,style=MaterialTheme.typography.labelSmall)
+                            else Text(focusCapabilities.display(focusValue),color=Color.White,style=MaterialTheme.typography.labelSmall)
+                        }
+                        if(!autoFocus && focusCapabilities.manual) {
+                            Row(Modifier.widthIn(max=270.dp),verticalAlignment=Alignment.CenterVertically){
+                                Text(if(focusCapabilities.units=="%")"0%" else "Far",color=Color.White,style=MaterialTheme.typography.labelSmall)
+                                Slider(value=focusValue,onValueChange=::setManual,enabled=!busy,modifier=Modifier.weight(1f).padding(horizontal=6.dp))
+                                Text(if(focusCapabilities.units=="%")"100%" else "Near",color=Color.White,style=MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                    }
+                }
+                Spacer(Modifier.height(6.dp))
+            }
             if(status.isNotBlank()) Surface(color=Color.Black.copy(.55f),shape=RoundedCornerShape(14.dp)){
                 Text(status,modifier=Modifier.padding(horizontal=12.dp,vertical=6.dp),color=Color.White,style=MaterialTheme.typography.bodySmall)
             }
@@ -213,6 +303,10 @@ import kotlin.math.max
                 if(mode==CaptureMode.NIGHT) Text(if(source?.usb==null && source!=null && catalog.extension(source)) "Uses the device's night extension." else "Four-frame noise reduction. Keep the camera still.",style=MaterialTheme.typography.bodySmall)
                 Row(verticalAlignment=Alignment.CenterVertically){Text("Composition grid",Modifier.weight(1f));Switch(grid,{grid=it;prefs.edit().putBoolean("grid",it).apply()})}
                 if(mode==CaptureMode.VIDEO) Row(verticalAlignment=Alignment.CenterVertically){Text("Record microphone audio",Modifier.weight(1f));Switch(audio,{audio=it;prefs.edit().putBoolean("audio",it).apply()})}
+                if(ready && !focusCapabilities.auto && !focusCapabilities.manual)
+                    Text("This source or mode does not expose adjustable focus.",style=MaterialTheme.typography.bodySmall)
+                else if(ready && focusCapabilities.auto && !focusCapabilities.tap)
+                    Text("Autofocus is global; this source does not expose focus regions.",style=MaterialTheme.typography.bodySmall)
                 Text("Stream / capture resolution",style=MaterialTheme.typography.titleMedium)
                 LazyColumn(Modifier.heightIn(max=350.dp)) {items(options) { opt ->
                     ListItem(headlineContent={Text(opt.label)},supportingContent=if(opt.range!=null && opt.range.lower!=opt.range.upper) {{Text("AE range ${opt.range.lower}–${opt.range.upper} fps")}} else null,

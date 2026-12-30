@@ -5,10 +5,12 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.ImageFormat
+import android.graphics.Rect
 import android.graphics.SurfaceTexture
 import android.hardware.camera2.*
 import android.hardware.camera2.params.ExtensionSessionConfiguration
 import android.hardware.camera2.params.OutputConfiguration
+import android.hardware.camera2.params.MeteringRectangle
 import android.hardware.camera2.params.SessionConfiguration
 import android.media.ImageReader
 import android.media.MediaRecorder
@@ -16,15 +18,16 @@ import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
-import android.util.Range
 import android.view.Surface
 import androidx.exifinterface.media.ExifInterface
 import java.io.File
 import java.util.concurrent.Executor
-import kotlin.math.min
 
 interface CaptureEngine {
     fun shutter(audio: Boolean = false)
+    fun setFocus(auto: Boolean, fraction: Float) {}
+    fun setFlash(mode:FlashMode) {}
+    fun tapFocus(nx:Float,ny:Float):Boolean = false
     fun close()
 }
 class CameraEngine(
@@ -32,7 +35,8 @@ class CameraEngine(
     private val source: CameraSource, private val mode: CaptureMode, private val option: StreamOption,
     texture: SurfaceTexture, private val rotation: () -> Int,
     private val status: (String) -> Unit, private val ready: (Boolean) -> Unit,
-    private val busy: (Boolean) -> Unit, private val recording: (Boolean) -> Unit
+    private val busy: (Boolean) -> Unit, private val recording: (Boolean) -> Unit,
+    private val focusInfo: (FocusCapabilities) -> Unit, private val focusFeedback: (FocusFeedback) -> Unit
 ) : CaptureEngine {
     private val main = Handler(Looper.getMainLooper())
     private val thread = HandlerThread("lyd-camera").apply { start() }
@@ -54,11 +58,74 @@ class CameraEngine(
     private var stackOrientation = ExifInterface.ORIENTATION_NORMAL
     private val nativeNight = mode == CaptureMode.NIGHT && catalog.extension(source)
     private val characteristics = catalog.characteristics(source)
+    private val logicalCharacteristics = catalog.manager.getCameraCharacteristics(requireNotNull(source.cameraId))
+    private val physicalKeys = if(source.physicalId!=null) logicalCharacteristics.availablePhysicalCameraRequestKeys.orEmpty() else emptyList()
+    private val requestKeys = logicalCharacteristics.availableCaptureRequestKeys.orEmpty()
+    private val afModes = characteristics.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES) ?: intArrayOf()
+    private val minFocus = characteristics.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
+    private fun canControl(key:CaptureRequest.Key<*>)=if(source.physicalId==null)key in requestKeys else key in physicalKeys
+    private val afPreferred = (listOf(if(mode==CaptureMode.VIDEO)CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO else CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE,
+        CaptureRequest.CONTROL_AF_MODE_AUTO,CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE,CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO,CaptureRequest.CONTROL_AF_MODE_MACRO)
+        .firstOrNull{it in afModes})
+    private val focusCapabilities=FocusCapabilities(
+        auto=!nativeNight && afPreferred!=null && canControl(CaptureRequest.CONTROL_AF_MODE),
+        manual=!nativeNight && minFocus>0f && CaptureRequest.CONTROL_AF_MODE_OFF in afModes &&
+            canControl(CaptureRequest.CONTROL_AF_MODE) && canControl(CaptureRequest.LENS_FOCUS_DISTANCE),
+        tap=!nativeNight && afPreferred!=null && canControl(CaptureRequest.CONTROL_AF_MODE) && canControl(CaptureRequest.CONTROL_AF_TRIGGER) &&
+            canControl(CaptureRequest.CONTROL_AF_REGIONS) && (characteristics.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF)?:0)>0,
+        maximum=minFocus)
+    private val flashCapabilities=catalog.flashCapabilities(source,mode)
+    private var flashMode=FlashMode.OFF
+    private var autoVideoTorch=false
+    private var lastExposure:Long?=null
+    private var lastIso:Int?=null
+    private var aeFlashRequired=false
+    private var pendingAutoPhoto=false
+    private var sawPrecapture=false
+    private var precaptureCycle=0L
+    private var focusAuto=focusCapabilities.auto
+    private var focusFraction=0f
+    private var focusArea: MeteringRectangle?=null
+    private var focusCycle=0L
+    private var cropRegion:Rect?=null
+    private val focusUpdate = Runnable { if(!closed && session!=null) runCatching { repeatPreview() }.onFailure{emit(it.message ?: "Focus update failed")} }
+    private var lastFeedback=FocusFeedback.IDLE
+    private fun feedback(value:FocusFeedback){if(value!=lastFeedback){lastFeedback=value;main.post{if(!closed)focusFeedback(value)}}}
+    private val previewCallback=object:CameraCaptureSession.CaptureCallback(){
+        override fun onCaptureCompleted(session:CameraCaptureSession,request:CaptureRequest,result:TotalCaptureResult){
+            val actual=source.physicalId?.let{result.physicalCameraResults[it]} ?: result
+            cropRegion=actual.get(CaptureResult.SCALER_CROP_REGION)
+            lastExposure=actual.get(CaptureResult.SENSOR_EXPOSURE_TIME)
+            lastIso=actual.get(CaptureResult.SENSOR_SENSITIVITY)
+            val ae=actual.get(CaptureResult.CONTROL_AE_STATE)
+            aeFlashRequired=ae==CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED
+            if(pendingAutoPhoto){
+                if(ae==CaptureResult.CONTROL_AE_STATE_PRECAPTURE||ae==CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED)sawPrecapture=true
+                else if(sawPrecapture && ae!=CaptureResult.CONTROL_AE_STATE_SEARCHING)finishAutoPhoto()
+            }
+            if(focusArea!=null && request.tag==focusCycle) {
+                val state=actual.get(CaptureResult.CONTROL_AF_STATE)
+                when(state){
+                    CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED -> feedback(FocusFeedback.FOCUSED)
+                    CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED -> feedback(FocusFeedback.FAILED)
+                    CaptureResult.CONTROL_AF_STATE_ACTIVE_SCAN -> feedback(FocusFeedback.SEARCHING)
+                }
+            }
+        }
+    }
+    private fun makeRequest(template:Int):CaptureRequest.Builder =
+        if(source.physicalId!=null)requireNotNull(device).createCaptureRequest(template,setOf(source.physicalId))
+        else requireNotNull(device).createCaptureRequest(template)
+    private fun <T> focusKey(req:CaptureRequest.Builder,key:CaptureRequest.Key<T>,value:T){
+        if(source.physicalId!=null && key in physicalKeys) req.setPhysicalCameraKey(key,value,source.physicalId)
+        else if(source.physicalId==null && key in requestKeys) req.set(key,value)
+    }
     val previewSize = catalog.previewSize(source,mode,option.size)
     private val preview: Surface
     init {
         texture.setDefaultBufferSize(previewSize.width,previewSize.height)
         preview = Surface(texture)
+        main.post{if(!closed)focusInfo(focusCapabilities)}
         open()
     }
     private fun emit(text: String) { main.post { if(!closed) status(text) } }
@@ -66,7 +133,7 @@ class CameraEngine(
     private fun setBusy(value: Boolean) { capturing = value; main.post { if(!closed) busy(value) } }
     private fun setRecording(value: Boolean) { isRecording=value; main.post { if(!closed) recording(value) } }
     private fun failed(t: Throwable) {
-        framesRemaining=0; stack?.recycle(); stack=null
+        pendingAutoPhoto=false;framesRemaining=0; stack?.recycle(); stack=null
         setBusy(false); emit(t.message ?: "Camera operation failed")
     }
     @SuppressLint("MissingPermission")
@@ -126,10 +193,10 @@ class CameraEngine(
                         if(closed) { s.close();return }
                         session=s
                         try {
-                            val req=cam.createCaptureRequest(if(record != null || mode==CaptureMode.VIDEO) CameraDevice.TEMPLATE_RECORD else CameraDevice.TEMPLATE_PREVIEW)
-                            req.addTarget(preview);record?.let(req::addTarget)
-                            applyControls(req)
-                            s.setRepeatingRequest(req.build(),null,handler)
+                            repeatPreview(record)
+                            if(focusArea!=null && focusCapabilities.tap) {
+                                s.capture(previewRequest(record,CaptureRequest.CONTROL_AF_TRIGGER_START),previewCallback,handler)
+                            }
                             after?.invoke()
                             setReady(true)
                         } catch(t: Throwable) { cleanupRecorder(false);failed(t) }
@@ -140,17 +207,105 @@ class CameraEngine(
                 }))
         }
     }
+    private fun previewRequest(record:Surface?=recordingSurface, trigger:Int=CaptureRequest.CONTROL_AF_TRIGGER_IDLE,
+                               aeTrigger:Int=CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_IDLE): CaptureRequest {
+        val req=makeRequest(if(record!=null||mode==CaptureMode.VIDEO) CameraDevice.TEMPLATE_RECORD else CameraDevice.TEMPLATE_PREVIEW)
+        req.addTarget(preview);record?.let(req::addTarget)
+        applyControls(req)
+        if(focusCapabilities.tap)focusKey(req,CaptureRequest.CONTROL_AF_TRIGGER,trigger)
+        if(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER in requestKeys)req.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER,aeTrigger)
+        req.setTag(focusCycle)
+        return req.build()
+    }
+    private fun repeatPreview(record:Surface?=recordingSurface) {
+        requireNotNull(session).setRepeatingRequest(previewRequest(record),previewCallback,handler)
+    }
     private fun applyControls(req: CaptureRequest.Builder) {
         req.set(CaptureRequest.CONTROL_MODE,CaptureRequest.CONTROL_MODE_AUTO)
-        val af = characteristics.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES).orEmpty()
-        val preferred = if(mode==CaptureMode.VIDEO) CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO else CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
-        if(preferred in af) req.set(CaptureRequest.CONTROL_AF_MODE,preferred)
+        if(flashCapabilities.available){
+            val autoStill=mode==CaptureMode.PHOTO && flashMode==FlashMode.AUTO && flashCapabilities.automatic
+            req.set(CaptureRequest.CONTROL_AE_MODE,if(autoStill)CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH else CaptureRequest.CONTROL_AE_MODE_ON)
+            val torch=flashMode==FlashMode.ON || (mode==CaptureMode.VIDEO && flashMode==FlashMode.AUTO && autoVideoTorch)
+            req.set(CaptureRequest.FLASH_MODE,if(torch)CaptureRequest.FLASH_MODE_TORCH else CaptureRequest.FLASH_MODE_OFF)
+        }
+        if(!focusAuto&&focusCapabilities.manual) {
+            focusKey(req,CaptureRequest.CONTROL_AF_MODE,CaptureRequest.CONTROL_AF_MODE_OFF)
+            focusKey(req,CaptureRequest.LENS_FOCUS_DISTANCE,focusFraction*minFocus)
+        } else if(focusCapabilities.auto) {
+            val af=if(focusArea!=null&&CaptureRequest.CONTROL_AF_MODE_AUTO in afModes)CaptureRequest.CONTROL_AF_MODE_AUTO else afPreferred!!
+            focusKey(req,CaptureRequest.CONTROL_AF_MODE,af)
+            if(focusCapabilities.tap) {
+                val region=focusArea
+                if(region!=null)focusKey(req,CaptureRequest.CONTROL_AF_REGIONS,arrayOf(region))
+                else {
+                    val active=characteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+                    if(active!=null)focusKey(req,CaptureRequest.CONTROL_AF_REGIONS,arrayOf(MeteringRectangle(active,0)))
+                }
+            }
+        }
         if(mode==CaptureMode.VIDEO) option.range?.let { req.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE,it) }
         if(mode==CaptureMode.NIGHT) {
             characteristics.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)?.minByOrNull { it.lower }?.let {
                 req.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE,it)
             }
         }
+    }
+    override fun setFlash(mode:FlashMode) {
+        handler.post{
+            if(closed||!flashCapabilities.available||(mode==FlashMode.AUTO&&!flashCapabilities.automatic)||capturing)return@post
+            flashMode=mode
+            autoVideoTorch=this.mode==CaptureMode.VIDEO&&mode==FlashMode.AUTO&&isRecording&&FlashMath.lowLight(lastExposure,lastIso,aeFlashRequired)
+            if(session!=null)runCatching{repeatPreview()}.onFailure{emit(it.message ?: "Flash setting unavailable")}
+        }
+    }
+    private fun startAutoPhoto() {
+        setBusy(true);pendingAutoPhoto=true;sawPrecapture=false;precaptureCycle++
+        val cycle=precaptureCycle
+        emit("Metering automatic flash…")
+        try{
+            requireNotNull(session).capture(previewRequest(aeTrigger=CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_START),previewCallback,handler)
+            handler.postDelayed({if(pendingAutoPhoto&&precaptureCycle==cycle)finishAutoPhoto()},1800)
+        }catch(e:Exception){failed(e)}
+    }
+    private fun finishAutoPhoto(){
+        if(!pendingAutoPhoto||closed)return
+        pendingAutoPhoto=false
+        try{captureStill()}catch(e:Exception){failed(e)}
+    }
+    override fun setFocus(auto:Boolean,fraction:Float){
+        handler.post{
+            if(closed||nativeNight||(auto&&!focusCapabilities.auto)||(!auto&&!focusCapabilities.manual)) return@post
+            val wasTapped=focusArea!=null
+            // Cancel a prior AF lock when returning to continuous AF or switching to MF.
+            if(wasTapped&&session!=null)runCatching{session?.capture(previewRequest(trigger=CaptureRequest.CONTROL_AF_TRIGGER_CANCEL),previewCallback,handler)}
+            focusAuto=auto;focusFraction=fraction.coerceIn(0f,1f);focusArea=null;focusCycle++
+            feedback(FocusFeedback.IDLE)
+            handler.removeCallbacks(focusUpdate);handler.postDelayed(focusUpdate,35)
+        }
+    }
+    override fun tapFocus(nx:Float,ny:Float):Boolean {
+        if(closed || !focusCapabilities.tap) return false
+        handler.post {
+            if(closed||!focusAuto||capturing||session==null)return@post
+            try {
+                val active=requireNotNull(characteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE))
+                val crop=Rect(cropRegion ?: active).apply{if(!intersect(active))set(active)}
+                val (x,y)=FocusMath.sensorPoint(nx,ny,crop.left,crop.top,crop.width(),crop.height(),previewSize.width,previewSize.height)
+                val rw=(crop.width()/10).coerceIn(1,crop.width());val rh=(crop.height()/10).coerceIn(1,crop.height())
+                val left=(x-rw/2).coerceIn(crop.left,crop.right-rw)
+                val top=(y-rh/2).coerceIn(crop.top,crop.bottom-rh)
+                val s=requireNotNull(session)
+                // Reset prior AF, then configure the tapped region and trigger a new scan.
+                s.capture(previewRequest(trigger=CaptureRequest.CONTROL_AF_TRIGGER_CANCEL),previewCallback,handler)
+                focusArea=MeteringRectangle(left,top,rw,rh,MeteringRectangle.METERING_WEIGHT_MAX)
+                focusCycle++;lastFeedback=FocusFeedback.IDLE;feedback(FocusFeedback.SEARCHING)
+                repeatPreview()
+                s.capture(previewRequest(trigger=CaptureRequest.CONTROL_AF_TRIGGER_START),previewCallback,handler)
+                val cycle=focusCycle
+                handler.postDelayed({if(focusCycle==cycle&&focusArea!=null)feedback(FocusFeedback.IDLE)},2500)
+            }catch(e:Exception){feedback(FocusFeedback.FAILED);emit(e.message ?: "Tap focus unavailable")}
+        }
+        return true
     }
     private fun orientation(): Int {
         val sensor=characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
@@ -165,29 +320,32 @@ class CameraEngine(
                 if(mode==CaptureMode.VIDEO) {
                     if(isRecording) stopRecording() else startRecording(audio)
                 } else {
-                    val cam=requireNotNull(device)
-                    val surface=requireNotNull(reader).surface
-                    setBusy(true)
-                    framesRemaining=if(mode==CaptureMode.NIGHT && !nativeNight) 4 else 1
-                    stackCount=0
-                    val req=cam.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
-                        addTarget(surface);set(CaptureRequest.JPEG_ORIENTATION,orientation())
-                        if(!nativeNight) applyControls(this)
-                    }.build()
-                    emit(if(mode==CaptureMode.NIGHT) "Hold steady — capturing night image" else "Capturing…")
-                    if(nativeNight && Build.VERSION.SDK_INT>=31) requireNotNull(extensionSession).capture(req,executor,object: CameraExtensionSession.ExtensionCaptureCallback(){
-                        override fun onCaptureFailed(session: CameraExtensionSession,request: CaptureRequest) { failed(IllegalStateException("Night capture failed")) }
-                    }) else {
-                        val s=requireNotNull(session)
-                        val cb=object: CameraCaptureSession.CaptureCallback() {
-                            override fun onCaptureFailed(session: CameraCaptureSession,request: CaptureRequest,failure: CaptureFailure) { failed(IllegalStateException("Capture failed")) }
-                        }
-                        if(framesRemaining==1) s.capture(req,cb,handler) else s.captureBurst(List(framesRemaining){req},cb,handler)
-                    }
-                    handler.postDelayed({ if(capturing && framesRemaining>0) failed(IllegalStateException("Capture timed out")) },30_000)
+                    if(mode==CaptureMode.PHOTO&&flashMode==FlashMode.AUTO&&flashCapabilities.automatic&&
+                        CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER in requestKeys)startAutoPhoto() else captureStill()
                 }
             } catch(t: Throwable) { cleanupRecorder(false);failed(t) }
         }
+    }
+    private fun captureStill() {
+        val surface=requireNotNull(reader).surface
+        setBusy(true)
+        framesRemaining=if(mode==CaptureMode.NIGHT && !nativeNight) 4 else 1
+        stackCount=0
+        val req=makeRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+            addTarget(surface);set(CaptureRequest.JPEG_ORIENTATION,orientation())
+            if(!nativeNight) applyControls(this)
+        }.build()
+        emit(if(mode==CaptureMode.NIGHT) "Hold steady — capturing night image" else "Capturing…")
+        if(nativeNight && Build.VERSION.SDK_INT>=31) requireNotNull(extensionSession).capture(req,executor,object: CameraExtensionSession.ExtensionCaptureCallback(){
+            override fun onCaptureFailed(session: CameraExtensionSession,request: CaptureRequest) { failed(IllegalStateException("Night capture failed")) }
+        }) else {
+            val s=requireNotNull(session)
+            val cb=object: CameraCaptureSession.CaptureCallback() {
+                override fun onCaptureFailed(session: CameraCaptureSession,request: CaptureRequest,failure: CaptureFailure) { failed(IllegalStateException("Capture failed")) }
+            }
+            if(framesRemaining==1) s.capture(req,cb,handler) else s.captureBurst(List(framesRemaining){req},cb,handler)
+        }
+        handler.postDelayed({ if(capturing && framesRemaining>0) failed(IllegalStateException("Capture timed out")) },30_000)
     }
     private fun receive(bytes: ByteArray) {
         framesRemaining--
@@ -227,6 +385,7 @@ class CameraEngine(
     @Suppress("DEPRECATION")
     private fun startRecording(audio: Boolean) {
         setBusy(true)
+        if(flashMode==FlashMode.AUTO)autoVideoTorch=FlashMath.lowLight(lastExposure,lastIso,aeFlashRequired)
         val f=store.temp("mp4");recordingFile=f
         val r=if(Build.VERSION.SDK_INT >= 31) MediaRecorder(context) else MediaRecorder()
         recorder=r
@@ -254,7 +413,7 @@ class CameraEngine(
         val recorded=if(r!=null && isRecording && save) runCatching { r.stop() }.isSuccess else false
         runCatching { r?.reset() };runCatching { r?.release() }
         recordingSurface?.release();recordingSurface=null
-        setRecording(false)
+        setRecording(false);autoVideoTorch=false
         if(f!=null) {
             if(recorded) runCatching { store.saveCapture(f) }.onSuccess(::emit).onFailure(::failed)
             else { f.delete();if(save) emit("Recording was too short or failed") }

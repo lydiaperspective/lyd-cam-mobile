@@ -69,6 +69,18 @@ class CameraCatalog(context: Context) {
             e.getExtensionSupportedSizes(CameraExtensionCharacteristics.EXTENSION_NIGHT,ImageFormat.JPEG).isNotEmpty() &&
             e.getExtensionSupportedSizes(CameraExtensionCharacteristics.EXTENSION_NIGHT,SurfaceTexture::class.java).isNotEmpty()
     }.getOrDefault(false)
+    fun flashCapabilities(source:CameraSource,mode:CaptureMode):FlashCapabilities {
+        if(source.cameraId==null||mode==CaptureMode.NIGHT)return FlashCapabilities()
+        return runCatching{
+            val logical=manager.getCameraCharacteristics(source.cameraId)
+            val keys=logical.availableCaptureRequestKeys.orEmpty()
+            val flash=logical.get(CC.FLASH_INFO_AVAILABLE)==true &&
+                android.hardware.camera2.CaptureRequest.FLASH_MODE in keys &&
+                android.hardware.camera2.CaptureRequest.CONTROL_AE_MODE in keys
+            val ae=logical.get(CC.CONTROL_AE_AVAILABLE_MODES)?:intArrayOf()
+            FlashCapabilities(flash,flash&&(mode==CaptureMode.VIDEO||android.hardware.camera2.CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH in ae))
+        }.getOrDefault(FlashCapabilities())
+    }
     fun options(source: CameraSource, mode: CaptureMode): List<StreamOption> {
         if(source.usb != null) return emptyList()
         val c = characteristics(source)

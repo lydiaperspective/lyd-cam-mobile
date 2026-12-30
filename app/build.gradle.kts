@@ -10,8 +10,8 @@ android {
         applicationId = "com.lyd.cam"
         minSdk = 30
         targetSdk = 35
-        versionCode = providers.gradleProperty("releaseVersionCode").orNull?.toInt() ?: 1
-        versionName = providers.gradleProperty("releaseVersionName").orNull ?: "0.1.0"
+        versionCode = providers.gradleProperty("releaseVersionCode").orNull?.toInt() ?: 1001
+        versionName = providers.gradleProperty("releaseVersionName").orNull ?: "0.1.1"
     }
     signingConfigs {
         if (System.getenv("ANDROID_KEYSTORE_PATH") != null) {

@@ -145,6 +145,9 @@ private fun thumb(file:File,kind:FileKind,limit:Int):Bitmap? = runCatching {
         onDispose { activity.window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE) }
     }
     val allAssets=remember(version,currentId){currentId?.let(store::assets).orEmpty()}
+    LaunchedEffect(importView) {
+        if(!importView) albums.filter{it.minutes==0&&it.id!=currentId}.forEach{unlocked.remove(it.id)}
+    }
     fun navigateBack(){
         if(working)return
         when {

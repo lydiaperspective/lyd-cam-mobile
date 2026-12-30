@@ -23,7 +23,8 @@ class UvcEngine(
     private val texture: SurfaceTexture, private val mode: CaptureMode, private val requested: StreamOption?,
     private val options: (List<StreamOption>,StreamOption)->Unit,
     private val status: (String)->Unit, private val ready: (Boolean)->Unit,
-    private val busy: (Boolean)->Unit, private val recording: (Boolean)->Unit
+    private val busy: (Boolean)->Unit, private val recording: (Boolean)->Unit,
+    private val focusInfo:(FocusCapabilities)->Unit
 ) : CaptureEngine {
     private val main=Handler(Looper.getMainLooper())
     private val worker=Executors.newSingleThreadExecutor()
@@ -36,6 +37,9 @@ class UvcEngine(
     private var record=false
     private var stack: Bitmap?=null
     private var count=0
+    private var focusCaps=FocusCapabilities()
+    private var focusMinimum=0
+    private var focusMaximum=0
     init {
         UVCUtils.init(context.applicationContext)
         helper=CameraHelper()
@@ -68,6 +72,7 @@ class UvcEngine(
                     if(!closed) {
                         val negotiated=helper.previewSize
                         if(negotiated!=null && negotiated.width==chosen.width && negotiated.height==chosen.height && negotiated.fps==chosen.fps && negotiated.type==chosen.format) {
+                            readFocusControls()
                             ready(true);status("USB · ${chosen.label}")
                         } else { ready(false);status("USB stream negotiation failed. Select a different format or resolution.") }
                     }
@@ -80,6 +85,27 @@ class UvcEngine(
             override fun onError(d: UsbDevice,e: CameraException) { if(!closed) { ready(false);status(e.message ?: "USB camera open failed") } }
         })
         helper.selectDevice(device)
+    }
+    private fun readFocusControls(){
+        focusCaps=runCatching{
+            val control=requireNotNull(helper.uvcControl)
+            val auto=control.isFocusAutoEnable
+            val limits=if(control.isFocusAbsoluteEnable)control.updateFocusAbsoluteLimit() else null
+            focusMinimum=limits?.getOrNull(0)?:0;focusMaximum=limits?.getOrNull(1)?:0
+            val manual=focusMaximum>focusMinimum
+            val fraction=if(manual)((control.focusAbsolute-focusMinimum).toFloat()/(focusMaximum-focusMinimum)).coerceIn(0f,1f) else 0f
+            if(auto)control.setFocusAuto(true)
+            FocusCapabilities(auto,manual,false,100f,"%",fraction)
+        }.getOrDefault(FocusCapabilities())
+        focusInfo(focusCaps)
+    }
+    override fun setFocus(auto:Boolean,fraction:Float) {
+        if(closed||!opened || (auto&&!focusCaps.auto) || (!auto&&!focusCaps.manual))return
+        runCatching{
+            val control=requireNotNull(helper.uvcControl)
+            if(focusCaps.auto)control.setFocusAuto(auto)
+            if(!auto)control.focusAbsolute=(focusMinimum+fraction.coerceIn(0f,1f)*(focusMaximum-focusMinimum)).toInt()
+        }.onFailure{status(it.message ?: "USB focus update failed")}
     }
     private fun fail(text:String) { capturing=false;busy(false);status(text) }
     override fun shutter(audio: Boolean) {

@@ -8,7 +8,9 @@ import android.net.Uri
 import androidx.documentfile.provider.DocumentFile
 import androidx.exifinterface.media.ExifInterface
 import java.io.File
-import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.io.InputStream
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -38,10 +40,28 @@ data class Album(val id: String, val title: String, val kind: AlbumKind, val dir
                  val lock: LockKind, val secret: String, val minutes: Int)
 data class Asset(val id: String, val albumId: String, val name: String, val kind: FileKind,
                  val path: String, val date: Long, val importedAt: Long, val sourceName: String,
-                 val editRecipe: String?)
+                 val editRecipe: String?, val sha256: String? = null)
 data class ImportCandidate(val uri: Uri, val name: String, val kind: FileKind, val modified: Long, val bytes: Long)
 data class CopiedSource(val uri: Uri, val hash: String, val assetId: String)
-data class ImportResult(val albumId: String, val copied: List<CopiedSource>, val failures: List<String>)
+enum class DuplicatePolicy { SKIP, OVERWRITE }
+enum class ImportDecision { COPY, OVERWRITE, SKIP }
+object DuplicateRules {
+    fun decision(alreadyCopied:Boolean, hasExisting:Boolean, authorizedMatch:Boolean, policy:DuplicatePolicy):ImportDecision =
+        when {
+            alreadyCopied -> ImportDecision.SKIP
+            !hasExisting -> ImportDecision.COPY
+            policy==DuplicatePolicy.OVERWRITE && authorizedMatch -> ImportDecision.OVERWRITE
+            else -> ImportDecision.SKIP
+        }
+}
+data class PlannedFile(val source: ImportCandidate, val digest: String, val duplicateIds: List<String>,
+                       val repeatedSelection: Boolean, val duplicateAlbumIds: Set<String> = emptySet())
+data class ImportPlan(val date: LocalDate, val entries: List<PlannedFile>, val failures: List<String>) {
+    val duplicateCount get() = entries.count { it.duplicateIds.isNotEmpty() || it.repeatedSelection }
+    val newCount get() = entries.size - duplicateCount
+}
+data class ImportResult(val albumId: String?, val copied: List<CopiedSource>,
+                        val failures: List<String>, val skipped: Int, val overwritten: Int)
 
 object GalleryRules {
     fun safeName(s: String): String = s.replace(Regex("[/\\\\:*?\"<>|\\p{Cntrl}]"), "_").trim().trim('.').take(160).ifBlank { "untitled" }
@@ -66,24 +86,37 @@ object GalleryRules {
     }.getOrDefault(false)
 }
 
-class GalleryStore(private val context: Context) : SQLiteOpenHelper(context, "gallery.db", null, 1) {
+class GalleryStore(private val context: Context) : SQLiteOpenHelper(context, "gallery.db", null, 2) {
     private val root = File(context.filesDir, "Library").apply { mkdirs() }
     private val prefs = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
     override fun onConfigure(db: SQLiteDatabase) { db.setForeignKeyConstraintsEnabled(true) }
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("CREATE TABLE albums(id TEXT PRIMARY KEY,title TEXT NOT NULL,kind TEXT NOT NULL,dir TEXT NOT NULL UNIQUE,lockKind TEXT NOT NULL DEFAULT 'NONE',secret TEXT NOT NULL DEFAULT '',minutes INTEGER NOT NULL DEFAULT 0)")
-        db.execSQL("CREATE TABLE assets(id TEXT PRIMARY KEY,albumId TEXT NOT NULL REFERENCES albums(id) ON DELETE CASCADE,name TEXT NOT NULL,kind TEXT NOT NULL,path TEXT NOT NULL UNIQUE,date INTEGER NOT NULL,importedAt INTEGER NOT NULL,sourceName TEXT NOT NULL,editRecipe TEXT)")
+        db.execSQL("CREATE TABLE assets(id TEXT PRIMARY KEY,albumId TEXT NOT NULL REFERENCES albums(id) ON DELETE CASCADE,name TEXT NOT NULL,kind TEXT NOT NULL,path TEXT NOT NULL UNIQUE,date INTEGER NOT NULL,importedAt INTEGER NOT NULL,sourceName TEXT NOT NULL,editRecipe TEXT,sha256 TEXT)")
         db.execSQL("CREATE INDEX album_dates ON assets(albumId,date DESC)")
+        db.execSQL("CREATE INDEX imported_hash ON assets(sha256) WHERE importedAt > 0")
         db.execSQL("INSERT INTO albums(id,title,kind,dir) VALUES('camera','Camera','STANDARD','Camera')")
     }
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if(oldVersion < 2) {
+            db.execSQL("ALTER TABLE assets ADD COLUMN sha256 TEXT")
+            db.execSQL("CREATE INDEX imported_hash ON assets(sha256) WHERE importedAt > 0")
+        }
+    }
     fun albums(): List<Album> = readableDatabase.rawQuery("SELECT id,title,kind,dir,lockKind,secret,minutes FROM albums ORDER BY rowid DESC", null).use { c ->
         buildList { while(c.moveToNext()) add(Album(c.getString(0),c.getString(1),AlbumKind.valueOf(c.getString(2)),c.getString(3),LockKind.valueOf(c.getString(4)),c.getString(5),c.getInt(6))) }
     }
     fun album(id: String) = albums().firstOrNull { it.id == id }
-    fun assets(album: String): List<Asset> = readableDatabase.rawQuery("SELECT id,albumId,name,kind,path,date,importedAt,sourceName,editRecipe FROM assets WHERE albumId=? ORDER BY date DESC", arrayOf(album)).use { c ->
-        buildList { while(c.moveToNext()) add(Asset(c.getString(0),c.getString(1),c.getString(2),FileKind.valueOf(c.getString(3)),c.getString(4),c.getLong(5),c.getLong(6),c.getString(7),if(c.isNull(8)) null else c.getString(8))) }
-    }
+    private val assetColumns = "id,albumId,name,kind,path,date,importedAt,sourceName,editRecipe,sha256"
+    private fun readAssets(where: String, args: Array<String>? = null): List<Asset> =
+        readableDatabase.rawQuery("SELECT $assetColumns FROM assets WHERE $where ORDER BY date DESC",args).use { c ->
+            buildList { while(c.moveToNext()) add(Asset(c.getString(0),c.getString(1),c.getString(2),
+                FileKind.valueOf(c.getString(3)),c.getString(4),c.getLong(5),c.getLong(6),c.getString(7),
+                if(c.isNull(8)) null else c.getString(8),if(c.isNull(9)) null else c.getString(9))) }
+        }
+    fun assets(album: String): List<Asset> = readAssets("albumId=?", arrayOf(album))
+    private fun asset(id: String): Asset? = readAssets("id=?",arrayOf(id)).firstOrNull()
+    private fun importedAssets(): List<Asset> = readAssets("importedAt > 0")
     fun file(asset: Asset) = File(root, asset.path)
     fun create(title: String, kind: AlbumKind, importDate: LocalDate? = null): Album {
         require(title.isNotBlank())
@@ -128,11 +161,11 @@ class GalleryStore(private val context: Context) : SQLiteOpenHelper(context, "ga
         while(result.exists()) { result = File(directory, "${base}_${n++}" + if(ext.isNotEmpty()) ".$ext" else "") }
         return result
     }
-    private fun add(album: Album, f: File, kind: FileKind, date: Long, importedAt: Long, source: String): Asset {
-        val a = Asset(UUID.randomUUID().toString(),album.id,f.name,kind,f.relativeTo(root).path,date,importedAt,source,null)
+    private fun add(album: Album, f: File, kind: FileKind, date: Long, importedAt: Long, source: String, hash: String? = null): Asset {
+        val a = Asset(UUID.randomUUID().toString(),album.id,f.name,kind,f.relativeTo(root).path,date,importedAt,source,null,hash)
         writableDatabase.insertOrThrow("assets",null,ContentValues().apply {
             put("id",a.id);put("albumId",a.albumId);put("name",a.name);put("kind",a.kind.name)
-            put("path",a.path);put("date",a.date);put("importedAt",a.importedAt);put("sourceName",a.sourceName)
+            put("path",a.path);put("date",a.date);put("importedAt",a.importedAt);put("sourceName",a.sourceName);put("sha256",a.sha256)
         })
         return a
     }
@@ -214,45 +247,104 @@ class GalleryStore(private val context: Context) : SQLiteOpenHelper(context, "ga
                 .atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
         }.getOrDefault(fallback)
     }
-    @Synchronized fun import(selected: List<ImportCandidate>, permittedAlbum: (Album) -> Boolean, progress: (Int,Int)->Unit): ImportResult {
+    /** Compare source contents, not interchangeable DSLR filenames or timestamps. Lazy migration
+     * indexes old imports without converting their bytes. Matching stored files are reverified. */
+    @Synchronized fun planImport(selected: List<ImportCandidate>, progress: (Int,Int)->Unit): ImportPlan {
         require(selected.isNotEmpty())
-        val today = LocalDate.now()
-        val album = create(today.toString(),AlbumKind.RAW,today)
-        check(permittedAlbum(album)) { "Unlock today's import gallery first" }
-        val successes = mutableListOf<CopiedSource>(); val failures = mutableListOf<String>()
-        selected.forEachIndexed { i, item ->
-            var result: File? = null
-            val staged = temp(item.name.substringAfterLast('.', "bin"))
-            try {
-                val hash = requireNotNull(context.contentResolver.openInputStream(item.uri)).use { inStream ->
-                    val digest = MessageDigest.getInstance("SHA-256")
-                    staged.outputStream().use { out ->
-                        val buffer = ByteArray(128*1024)
-                        while(true) { val n = inStream.read(buffer); if(n < 0) break; digest.update(buffer,0,n);out.write(buffer,0,n) }
-                    }
-                    digest.digest().joinToString("") { "%02x".format(it) }
+        val byHash = mutableMapOf<String,MutableList<Asset>>()
+        for(a in importedAssets()) {
+            val f=file(a)
+            if(!f.isFile) continue
+            val hash=a.sha256 ?: runCatching {
+                f.inputStream().use(GalleryRules::hash).also { value ->
+                    writableDatabase.update("assets",ContentValues().apply{put("sha256",value)},"id=?",arrayOf(a.id))
                 }
-                check(staged.length() > 0 && (item.bytes <= 0 || staged.length() == item.bytes)) { "File length changed" }
-                val date = captureDate(staged,item.modified.takeIf { it > 0 } ?: System.currentTimeMillis())
-                val path = GalleryRules.importPath(today,GalleryRules.dateOf(date))
-                val target = destination(File(root,path),item.name)
-                result = target
-                staged.copyTo(target)
-                check(target.inputStream().use(GalleryRules::hash) == hash) { "Verification failed" }
-                val added = add(album,target,item.kind,date,System.currentTimeMillis(),item.name)
-                successes.add(CopiedSource(item.uri,hash,added.id))
-            } catch(e: Exception) { result?.delete(); failures.add("${item.name}: ${e.message}") }
-            finally { staged.delete(); progress(i+1,selected.size) }
+            }.getOrNull() ?: continue
+            byHash.getOrPut(hash){mutableListOf()}.add(a)
         }
-        return ImportResult(album.id,successes,failures)
+        val seen = mutableSetOf<String>()
+        val entries = mutableListOf<PlannedFile>(); val failures = mutableListOf<String>()
+        // Cache disk verification for repeated selections of the same file content.
+        val verified = mutableMapOf<String,List<String>>()
+        selected.forEachIndexed { index,item ->
+            try {
+                val hash = requireNotNull(context.contentResolver.openInputStream(item.uri)).use(GalleryRules::hash)
+                val matches=verified.getOrPut(hash) {
+                    byHash[hash].orEmpty().filter { a ->
+                        runCatching { file(a).inputStream().use(GalleryRules::hash)==hash }.getOrDefault(false)
+                    }.map{it.id}
+                }
+                entries.add(PlannedFile(item,hash,matches,!seen.add(hash),byHash[hash].orEmpty().filter{it.id in matches}.map{it.albumId}.toSet()))
+            } catch(e:Exception) {failures.add("${item.name}: ${e.message}")}
+            finally {progress(index+1,selected.size)}
+        }
+        return ImportPlan(LocalDate.now(),entries,failures)
+    }
+
+    /** A duplicate overwrite replaces an existing verified original in place, retaining its asset
+     * ID, gallery and edit recipe. The staged replacement is written/verified before atomic rename.
+     * Never replace a different file just because it shares a name. */
+    private fun replaceOriginal(asset: Asset, staged: File, hash: String) {
+        val current=file(asset)
+        check(current.isFile && current.inputStream().use(GalleryRules::hash)==hash) { "Existing original changed; rescan the card" }
+        val pending=File.createTempFile(".reimport-",".pending",requireNotNull(current.parentFile))
+        try {
+            FileOutputStream(pending).use{out->staged.inputStream().use{it.copyTo(out)};out.fd.sync()}
+            check(pending.inputStream().use(GalleryRules::hash)==hash){"Replacement verification failed"}
+            Files.move(pending.toPath(),current.toPath(),StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING)
+        } finally {pending.delete()}
+    }
+
+    @Synchronized fun import(plan: ImportPlan, policy: DuplicatePolicy, permittedAlbum: (Album) -> Boolean, progress: (Int,Int)->Unit): ImportResult {
+        var destinationAlbum: Album?=null
+        val successes=mutableListOf<CopiedSource>();val failures=plan.failures.toMutableList()
+        var skipped=0;var overwritten=0
+        val importedThisRun=mutableSetOf<String>()
+        plan.entries.forEachIndexed { i,entry ->
+            val item=entry.source
+            try {
+                // Only use live, authorized duplicate destinations; protected gallery files
+                // cannot be overwritten without explicit authorization.
+                val matches=entry.duplicateIds.mapNotNull(::asset)
+                val existing=matches.firstOrNull{a->album(a.albumId)?.let(permittedAlbum)==true}
+                val decision=DuplicateRules.decision(entry.digest in importedThisRun,entry.duplicateIds.isNotEmpty(),existing!=null,policy)
+                if(decision==ImportDecision.SKIP){skipped++;return@forEachIndexed}
+                val staged=temp(item.name.substringAfterLast('.', "bin"))
+                try {
+                    requireNotNull(context.contentResolver.openInputStream(item.uri)).use { input ->
+                        FileOutputStream(staged).use{out->input.copyTo(out);out.fd.sync()}
+                    }
+                    check(staged.length()>0 && (item.bytes<=0||staged.length()==item.bytes)){"File length changed"}
+                    check(staged.inputStream().use(GalleryRules::hash)==entry.digest){"Source changed after duplicate check; rescan the card"}
+                    val added=if(decision==ImportDecision.OVERWRITE) {
+                        val original=requireNotNull(existing)
+                        replaceOriginal(original,staged,entry.digest);overwritten++;original
+                    } else {
+                        val album=destinationAlbum ?: create(plan.date.toString(),AlbumKind.RAW,plan.date).also{destinationAlbum=it}
+                        check(permittedAlbum(album)){"Unlock today's import gallery first"}
+                        val date=captureDate(staged,item.modified.takeIf{it>0}?:System.currentTimeMillis())
+                        val path=GalleryRules.importPath(plan.date,GalleryRules.dateOf(date))
+                        val target=destination(File(root,path),item.name)
+                        try {
+                            FileOutputStream(target).use{out->staged.inputStream().use{it.copyTo(out)};out.fd.sync()}
+                            check(target.inputStream().use(GalleryRules::hash)==entry.digest){"Verification failed"}
+                            add(album,target,item.kind,date,System.currentTimeMillis(),item.name,entry.digest)
+                        } catch(e:Exception){target.delete();throw e}
+                    }
+                    successes.add(CopiedSource(item.uri,entry.digest,added.id))
+                    importedThisRun.add(entry.digest)
+                } finally {staged.delete()}
+            } catch(e:Exception){failures.add("${item.name}: ${e.message}")}
+            finally {progress(i+1,plan.entries.size)}
+        }
+        return ImportResult(destinationAlbum?.id,successes,failures,skipped,overwritten)
     }
     /** Revalidate both source and stored original immediately before deleting any SD file. */
     @Synchronized fun deleteImportedSources(result: ImportResult): Pair<Int,List<String>> {
         var count = 0; val errors = mutableListOf<String>()
-        val assets = assets(result.albumId).associateBy { it.id }
         for(source in result.copied) {
             try {
-                val a = requireNotNull(assets[source.assetId]) { "Original no longer in import gallery" }
+                val a = requireNotNull(asset(source.assetId)) { "Original no longer in library" }
                 check(file(a).inputStream().use(GalleryRules::hash) == source.hash) { "Copied original changed" }
                 check(requireNotNull(context.contentResolver.openInputStream(source.uri)).use(GalleryRules::hash) == source.hash) { "SD source changed" }
                 check(android.provider.DocumentsContract.deleteDocument(context.contentResolver,source.uri)) { "SD card refused deletion" }
