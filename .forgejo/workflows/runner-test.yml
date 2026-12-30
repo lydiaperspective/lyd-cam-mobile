@@ -1,0 +1,19 @@
+name: Runner Test (Forgejo)
+on:
+  workflow_dispatch:
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Forgejo runner picked up this job"
+          uname -a
+          nproc
+          free -h
+          for tool in bash git node curl unzip python3; do
+            command -v "$tool" >/dev/null || { echo "Missing $tool"; exit 1; }
+          done

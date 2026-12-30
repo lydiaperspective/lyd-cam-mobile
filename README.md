@@ -163,6 +163,11 @@ Existing queued runs retain their original runner; cancel obsolete queued
 releases before starting the same tag manually. The existing signing secrets
 and Obtainium release format are unchanged.
 
+## Forgejo Actions (local runner)
+
+See [Forgejo Actions setup](docs/forgejo-actions.md) to build debug and signed APKs
+on a self-hosted Forgejo runner without changing the existing GitHub workflows.
+
 ## Signed releases / Obtainium
 In **Settings → Secrets and variables → Actions → New repository secret**, reuse the same LYD development keystore used on other LYD apps:
 - `ANDROID_KEYSTORE_BASE64` — base64-encoded JKS

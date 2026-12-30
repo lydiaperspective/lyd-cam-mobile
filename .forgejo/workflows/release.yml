@@ -1,0 +1,96 @@
+name: Signed Android release (Forgejo)
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release version (vMAJOR.MINOR.PATCH); blank uses release-version.txt'
+        required: false
+        type: string
+        default: ''
+      publish:
+        description: 'Publish to Forgejo Releases (writable repository only)'
+        required: true
+        type: choice
+        default: 'no'
+        options:
+          - 'no'
+          - 'yes'
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: https://github.com/actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: https://github.com/actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Prepare writable Android SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk="$HOME/.android/lyd-cam-sdk"
+          mkdir -p "$sdk"
+          printf 'ANDROID_HOME=%s\nANDROID_SDK_ROOT=%s\n' "$sdk" "$sdk" >> "$GITHUB_ENV"
+      - uses: https://github.com/android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
+      - id: version
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$TAG" ]]; then
+            TAG="$(tr -d '\r\n' < release-version.txt)"
+          fi
+          if [[ ! "$TAG" =~ ^v(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})$ ]]; then
+            echo "::error::Use a stable vMAJOR.MINOR.PATCH tag."
+            exit 1
+          fi
+          code=$(( BASH_REMATCH[1]*1000000 + BASH_REMATCH[2]*1000 + BASH_REMATCH[3] ))
+          (( code >= 1 && code <= 2100000000 ))
+          printf 'tag=%s\nname=%s\ncode=%s\n' "$TAG" "${TAG#v}" "$code" >> "$GITHUB_OUTPUT"
+      - run: bash ./gradlew --no-daemon :app:testDebugUnitTest :app:lintRelease
+      - name: Build using lyd-dev
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 || secrets.ANDROID_SIGNING_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD || secrets.ANDROID_SIGNING_STORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS || secrets.ANDROID_SIGNING_KEY_ALIAS || 'lyd-dev' }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD || secrets.ANDROID_SIGNING_KEY_PASSWORD }}
+          VERSION_NAME: ${{ steps.version.outputs.name }}
+          VERSION_CODE: ${{ steps.version.outputs.code }}
+        run: |
+          set -euo pipefail
+          : "${ANDROID_KEYSTORE_BASE64:?Missing keystore secret}"
+          : "${ANDROID_KEYSTORE_PASSWORD:?Missing keystore password}"
+          : "${ANDROID_KEY_PASSWORD:?Missing key password}"
+          [[ "$ANDROID_KEY_ALIAS" == 'lyd-dev' ]]
+          umask 077
+          export ANDROID_KEYSTORE_PATH="$(mktemp "$RUNNER_TEMP/lyd-cam.XXXXXXXX.jks")"
+          trap 'rm -f "$ANDROID_KEYSTORE_PATH"' EXIT
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$ANDROID_KEYSTORE_PATH"
+          unset ANDROID_KEYSTORE_BASE64
+          bash ./gradlew --no-daemon :app:assembleRelease "-PreleaseVersionName=$VERSION_NAME" "-PreleaseVersionCode=$VERSION_CODE"
+          rm -rf -- release-out
+          mkdir -p release-out
+          apk="release-out/lyd-cam-v$VERSION_NAME-universal.apk"
+          cp app/build/outputs/apk/release/app-release.apk "$apk"
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs "$apk"
+          (cd release-out && sha256sum ./*.apk > SHA256SUMS.txt)
+      - uses: https://data.forgejo.org/actions/upload-artifact@v3
+        with:
+          name: lyd-cam-signed
+          path: release-out/
+          if-no-files-found: error
+      - name: Publish to Forgejo Releases
+        if: inputs.publish == 'yes'
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+          RELEASE_TOKEN: ${{ github.token }}
+        run: python3 .forgejo/scripts/publish-release.py
