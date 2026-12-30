@@ -6,8 +6,10 @@ plugins {
 android {
     namespace = "com.lyd.cam"
     compileSdk = 35
+    buildToolsVersion = "35.0.0"
     defaultConfig {
         applicationId = "com.lyd.cam"
+        manifestPlaceholders["appLabel"] = "LYD Cam"
         minSdk = 30
         targetSdk = 35
         versionCode = providers.gradleProperty("releaseVersionCode").orNull?.toInt() ?: 1002
@@ -24,6 +26,12 @@ android {
         }
     }
     buildTypes {
+        debug {
+            // Test alongside the signed Obtainium release without replacing or deleting its gallery.
+            applicationIdSuffix = ".debug"
+            versionNameSuffix = "-debug"
+            manifestPlaceholders["appLabel"] = "LYD Cam (Debug)"
+        }
         release {
             signingConfig = signingConfigs.findByName("lydDev")
             isMinifyEnabled = false

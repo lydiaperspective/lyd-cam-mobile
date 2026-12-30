@@ -28,13 +28,96 @@ Gallery locks use Android's biometric / device credential prompt or a salted PBK
 ## Future RAW development / editing
 The database stores stable asset IDs, gallery membership, source filename, original file type, original capture/import timestamps, and a nullable non-destructive edit recipe. Original bytes are the source of truth. Future work should read RAW originals by asset ID, persist versioned edit parameters separately, cache rendered previews and write exported derivatives as new assets. Never overwrite the imported original. Native RAW decoding (e.g. LibRaw), demosaicing, tone curves and exported derivatives are deliberately not implemented yet.
 
-## Build
-Install JDK 17, Gradle 8.9, Android SDK 35 and build tools 35.0.0, then run:
-```sh
-./gradlew :app:testDebugUnitTest :app:assembleDebug :app:lintDebug
-```
-The Android CI workflow builds a debug APK artifact for main branches and PRs. Device-dependent functionality needs real hardware testing; see [hardware checklist](docs/hardware-test.md).
+## Build locally without GitHub Actions
 
+On CachyOS or other x86_64 Arch-based Linux systems, install the prerequisites
+and download the repository:
+
+```sh
+sudo pacman -S --needed git jdk17-openjdk curl unzip
+git clone https://github.com/lydiaperspective/lyd-cam-mobile.git
+cd lyd-cam-mobile
+bash build-local.sh
+```
+
+You can also download [the main branch ZIP](https://github.com/lydiaperspective/lyd-cam-mobile/archive/refs/heads/main.zip),
+extract it, open a terminal in the extracted folder, and run the same script.
+No GitHub runner or Android Studio installation is required. The script uses
+the included, checksum-pinned Gradle 8.9 wrapper and installs missing Android SDK
+packages (API 35, build-tools 35.0.0, platform-tools). It checks the downloaded
+Google command-line tools archive against its pinned SHA-256 and prompts for
+SDK license acceptance. It reuses an existing Android SDK or defaults to
+`$HOME/.android/lyd-cam-sdk`. The first build requires internet access and can
+take a while; subsequent builds reuse the SDK and Gradle cache. The script
+never changes the system Java selection, writes to system directories, or
+publishes a release.
+
+The completed APK is located at:
+
+```text
+app/build/outputs/apk/debug/app-debug.apk
+```
+
+Copy it to your phone and open it to install **LYD Cam (Debug)**, or connect
+your phone (USB debugging enabled and authorized) and run:
+
+```sh
+bash build-local.sh --install
+```
+
+If ADB cannot see the phone on CachyOS, install `android-udev` and reconnect it.
+For multiple devices, set `ANDROID_SERIAL` to the desired ADB serial.
+The debug app uses `com.lyd.cam.debug` and has separate private storage from
+the signed Obtainium app (`com.lyd.cam`). Its galleries and settings do not
+automatically transfer to the release app. This keeps an existing production
+installation and its originals safe; never uninstall an app containing your
+only copies of photos just to change signatures.
+
+Other commands:
+
+```sh
+bash build-local.sh --check           # Also run unit tests and lint
+bash build-local.sh --sdk-only        # Setup the SDK without building
+bash build-local.sh --check --install # Validate, build and install
+git pull                              # Retrieve newer source, if cloned with git
+```
+
+### Locally signed release (optional)
+
+If you want the same app ID and signing identity used by Obtainium, use the
+original **lyd-dev** keystore from your other LYD apps:
+
+```sh
+bash build-local.sh --release --check
+# Or build and install on an authorized phone:
+bash build-local.sh --release --install
+```
+
+The script privately prompts for the keystore path, store password and key
+password if not provided through the existing signing environment variables.
+The passwords are not written to a file or passed as command-line arguments.
+The version comes from `release-version.txt` and uses the same Android version
+code mapping as the release workflow. The signed APK is in
+`app/build/outputs/apk/release/app-release.apk`. It is only built locally, not
+uploaded to GitHub. GitHub repository Actions secrets cannot be read by the
+local script; you need the actual original JKS and its passwords. With the
+same original certificate and a compatible version, future signed Obtainium
+APKs can update it in place. An independently generated or debug signing
+certificate cannot.
+
+### Manual Gradle build
+
+With JDK 17 and the Android SDK already configured (`ANDROID_HOME` or
+`local.properties`), the wrapper can be used directly from Linux/macOS or
+Windows (`gradlew.bat` on Windows):
+
+```sh
+bash ./gradlew --no-daemon :app:testDebugUnitTest :app:assembleDebug :app:lintDebug
+```
+
+The Android CI workflow builds a debug APK artifact for main branches and PRs.
+Device-dependent functionality needs real hardware testing; see
+[hardware checklist](docs/hardware-test.md).
 
 ### Optional laptop runner (CachyOS)
 
@@ -93,7 +176,7 @@ Run **Actions → Signed Android release (Obtainium) → Run workflow** on main 
 
 https://github.com/lydiaperspective/lyd-cam-mobile
 
-Application ID: `com.lyd.cam`. Do not install the debug APK first if you want to later update directly using the signed release (different signatures).
+Application ID: `com.lyd.cam`. The separate debug app (`com.lyd.cam.debug`) does not replace the signed release; use the original lyd-dev keystore for an update-compatible local release.
 
 ## Immich storage provider (v0.1.2)
 
