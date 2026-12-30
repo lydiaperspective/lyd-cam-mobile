@@ -11,3 +11,21 @@
 - Import the same set twice: duplicate prompt must distinguish identical content even if renamed; files with identical names but different content must be treated as new. Choose Skip (no new duplicates, no SD removal eligibility), then Overwrite (preserve original asset IDs/gallery paths and verify bytes; locked duplicates must not be overwritten without access). Test duplicates from within one scan and source changed between preflight and copy.
 - Photo/video focus: on an AF-capable lens, switch between AF and MF, slide to far/near and check optical sharpness changes (including during video recording). In AF tap near each corner and center, check that the visible focus indicator and actual object sharpness correspond after rotation/cropping/mirroring. Tap again to refocus, press AF to resume continuous AF. Verify fixed focus sensors hide unsupported modes. USB global AF/MF should only appear when the UVC camera reports those controls; USB spatial AF regions are not provided by the current UVC library.
 - Flash: starts Off; select Automatic in bright and dark scenes and verify still flash is metered rather than forced. Always on keeps the LED illuminated during preview, photo capture and recording; switch back off or leave the camera and check that LED turns off. Video Auto should enable torch for low-light recording only, and hold the chosen state until recording ends or the user changes the setting. No flash control should appear on unsupported cameras or Night mode.
+
+
+### Viewfinder geometry (v0.1.3)
+- In portrait, select each exposed rear/front logical and physical camera. Point
+  at text or a rectangular screen. Check that the text is upright, the aspect
+  ratio is undistorted, and all four edges of the selected stream are visible
+  (black bars are expected when its aspect differs from the display).
+- Rotate to both landscape orientations and back to portrait, then rotate
+  180 degrees if the phone allows it. Confirm the preview remains upright.
+- Enable Fill viewfinder from capture options; confirm it uniformly crops the
+  preview rather than stretching it. Disable to recover the full frame.
+- Tap a near-side subject and check focus aligns with its visible position,
+  including mirrored front-camera preview. Taps in black bars must do nothing.
+- Capture photos and video in portrait and landscape; verify saved media is
+  upright and has the requested dimensions. The preview mirroring/fit setting
+  should not change original files. Check Night (native and fallback).
+- Connect a supported UVC camera and test different stream aspect ratios. Its
+  feed should stay upright and keep its proportions as the phone rotates.

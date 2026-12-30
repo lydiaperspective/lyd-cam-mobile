@@ -51,6 +51,7 @@ class CameraEngine(
     private var recordingFile: File? = null
     private var recordingSurface: Surface? = null
     private var isRecording = false
+    private var previewOpened = false
     private var capturing = false
     private var framesRemaining = 0
     private var stack: Bitmap? = null
@@ -199,6 +200,7 @@ class CameraEngine(
                             }
                             after?.invoke()
                             setReady(true)
+                            if(!previewOpened){previewOpened=true;if(record==null)emit("")}
                         } catch(t: Throwable) { cleanupRecorder(false);failed(t) }
                     }
                     override fun onConfigureFailed(s: CameraCaptureSession) {
@@ -222,6 +224,19 @@ class CameraEngine(
     }
     private fun applyControls(req: CaptureRequest.Builder) {
         req.set(CaptureRequest.CONTROL_MODE,CaptureRequest.CONTROL_MODE_AUTO)
+        // We handle the display orientation ourselves. Disable the optional
+        // backwards-compatibility rotate-and-crop transform where supported.
+        if(Build.VERSION.SDK_INT>=31 &&
+            CaptureRequest.SCALER_ROTATE_AND_CROP in requestKeys &&
+            CaptureRequest.SCALER_ROTATE_AND_CROP_NONE in (logicalCharacteristics.get(CameraCharacteristics.SCALER_AVAILABLE_ROTATE_AND_CROP_MODES)?:intArrayOf())){
+            req.set(CaptureRequest.SCALER_ROTATE_AND_CROP,CaptureRequest.SCALER_ROTATE_AND_CROP_NONE)
+        }
+        // A logically selected camera starts at its normal 1x field of view.
+        // Do not force logical zoom on physical-lens sessions.
+        if(source.physicalId==null&&CaptureRequest.CONTROL_ZOOM_RATIO in requestKeys&&
+            logicalCharacteristics.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)?.contains(1f)==true){
+            req.set(CaptureRequest.CONTROL_ZOOM_RATIO,1f)
+        }
         if(flashCapabilities.available){
             val autoStill=mode==CaptureMode.PHOTO && flashMode==FlashMode.AUTO && flashCapabilities.automatic
             req.set(CaptureRequest.CONTROL_AE_MODE,if(autoStill)CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH else CaptureRequest.CONTROL_AE_MODE_ON)
@@ -311,7 +326,7 @@ class CameraEngine(
         val sensor=characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
         val degrees=when(rotation()) { Surface.ROTATION_90->90;Surface.ROTATION_180->180;Surface.ROTATION_270->270;else->0 }
         val front=characteristics.get(CameraCharacteristics.LENS_FACING)==CameraCharacteristics.LENS_FACING_FRONT
-        return (sensor + (if(front) degrees else -degrees) + 360) % 360
+        return ViewfinderOrientation.captureDegrees(sensor,degrees,front)
     }
     override fun shutter(audio: Boolean) {
         handler.post {

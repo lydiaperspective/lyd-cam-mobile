@@ -6,12 +6,10 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
-import android.graphics.Matrix
 import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.hardware.usb.UsbManager
-import android.view.Surface
 import android.view.MotionEvent
 import android.view.TextureView
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -45,7 +43,6 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
-import kotlin.math.max
 import kotlinx.coroutines.delay
 
 @Composable fun Started(): Boolean {
@@ -85,6 +82,7 @@ import kotlinx.coroutines.delay
     var status by remember {mutableStateOf("Opening camera…")}
     var panel by remember {mutableStateOf<String?>(null)}
     var grid by remember {mutableStateOf(prefs.getBoolean("grid",false))}
+    var fillPreview by remember {mutableStateOf(prefs.getBoolean("fillPreview",false))}
     var audio by remember {mutableStateOf(prefs.getBoolean("audio",true))}
     var restart by remember {mutableIntStateOf(0)}
     val flashCapabilities=remember(source?.id,mode){source?.let{catalog.flashCapabilities(it,mode)}?:FlashCapabilities()}
@@ -94,6 +92,7 @@ import kotlinx.coroutines.delay
     var autoFocus by remember(source?.id,mode){mutableStateOf(true)}
     var focusValue by remember(source?.id,mode){mutableFloatStateOf(0f)}
     var focusPoint by remember{mutableStateOf<Offset?>(null)}
+    var previewGeometry by remember{mutableStateOf<ViewfinderGeometry?>(null)}
     var focusFeedback by remember{mutableStateOf(FocusFeedback.IDLE)}
     var tapSerial by remember{mutableIntStateOf(0)}
     LaunchedEffect(tapSerial){if(focusPoint!=null){delay(2000);focusPoint=null}}
@@ -122,32 +121,18 @@ import kotlinx.coroutines.delay
             key(source.id,mode,phoneSelected,usbRequested,restart) {
                 var localEngine by remember {mutableStateOf<CaptureEngine?>(null)}
                 DisposableEffect(Unit) {
-                    ready=false;busy=false;recording=false;focusPoint=null;flashChoice=FlashMode.OFF;status="Opening camera…"
+                    ready=false;busy=false;recording=false;focusPoint=null;previewGeometry=null;flashChoice=FlashMode.OFF;status="Opening camera…"
                     onDispose {localEngine?.close(); if(engine===localEngine) engine=null}
                 }
                 AndroidView(factory={c ->
-                    TextureView(c).apply {
-                        var dimensions: android.util.Size?=null
-                        fun transform() {
-                            val size=dimensions ?: return
-                            if(width<=0 || height<=0) return
-                            val w=width.toFloat();val h=height.toFloat()
-                            val chars=source.cameraId?.let { runCatching{catalog.characteristics(source)}.getOrNull() }
-                            val sensor=chars?.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
-                            val front=chars?.get(CameraCharacteristics.LENS_FACING)==CameraCharacteristics.LENS_FACING_FRONT
-                            val displayDegrees=when(display?.rotation){Surface.ROTATION_90->90;Surface.ROTATION_180->180;Surface.ROTATION_270->270;else->0}
-                            val angle=if(source.usb!=null) 0 else (sensor+ (if(front) displayDegrees else -displayDegrees)+360)%360
-                            val rotated=angle==90||angle==270
-                            val rw=if(rotated) size.height else size.width
-                            val rh=if(rotated) size.width else size.height
-                            val scale=max(w/rw,h/rh)
-                            setTransform(Matrix().apply {
-                                setScale(size.width/w,size.height/h,w/2,h/2)
-                                postRotate(angle.toFloat(),w/2,h/2)
-                                postScale(scale,scale,w/2,h/2)
-                                if(front) postScale(-1f,1f,w/2,h/2)
-                            })
-                        }
+                    // Camera2 configures the preview surface transform using the
+                    // opened camera's metadata, even for routed physical outputs.
+                    val previewChars=source.cameraId?.let{runCatching{catalog.manager.getCameraCharacteristics(it)}.getOrNull()}
+                    CameraViewfinder(c,
+                        previewChars?.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0,
+                        previewChars?.get(CameraCharacteristics.LENS_FACING)==CameraCharacteristics.LENS_FACING_FRONT,
+                        source.usb!=null){g->previewGeometry=g;focusPoint=null}.apply {
+                        fillFrame=fillPreview
                         contentDescription="Camera viewfinder"
                         setOnTouchListener { _,event ->
                             val canTap=ready && !busy && autoFocus && focusCapabilities.tap
@@ -155,12 +140,8 @@ import kotlinx.coroutines.delay
                             else when(event.actionMasked) {
                                 MotionEvent.ACTION_DOWN -> true
                                 MotionEvent.ACTION_UP -> {
-                                    val matrix=getTransform(Matrix())
-                                    val inverse=Matrix()
-                                    val xy=floatArrayOf(event.x,event.y)
-                                    if(matrix.invert(inverse) && width>0 && height>0) {
-                                        inverse.mapPoints(xy)
-                                        if(localEngine?.tapFocus((xy[0]/width).coerceIn(0f,1f),(xy[1]/height).coerceIn(0f,1f))==true){
+                                    sensorPointAt(event.x,event.y)?.let{(nx,ny)->
+                                        if(localEngine?.tapFocus(nx,ny)==true){
                                             focusPoint=Offset(event.x,event.y);focusFeedback=FocusFeedback.SEARCHING;tapSerial++
                                         }
                                     }
@@ -173,19 +154,19 @@ import kotlinx.coroutines.delay
                             override fun onSurfaceTextureAvailable(t:SurfaceTexture,w:Int,h:Int) {
                                 runCatching {
                                     val next=if(source.usb!=null) UvcEngine(c,store,source.usb,t,mode,usbRequested,
-                                        { list,chosen ->usbOptions=list;usbActual=chosen;dimensions=chosen.size;transform() },
+                                        { list,chosen ->usbOptions=list;usbActual=chosen;setStreamSize(chosen.size) },
                                         {status=it},{ready=it},{busy=it},{recording=it},receiveFocus)
                                     else CameraEngine(c,store,catalog,source,mode,requireNotNull(phoneSelected),t,
-                                        {display?.rotation ?: Surface.ROTATION_0},{status=it},{ready=it},{busy=it},{recording=it},receiveFocus,{focusFeedback=it}).also {dimensions=it.previewSize;transform()}
+                                        {displayRotation},{status=it},{ready=it},{busy=it},{recording=it},receiveFocus,{focusFeedback=it}).also {setStreamSize(it.previewSize)}
                                     localEngine=next;engine=next
                                 }.onFailure {status=it.message ?: "Unable to open camera"}
                             }
-                            override fun onSurfaceTextureSizeChanged(t:SurfaceTexture,w:Int,h:Int){transform()}
+                            override fun onSurfaceTextureSizeChanged(t:SurfaceTexture,w:Int,h:Int){refreshTransform()}
                             override fun onSurfaceTextureDestroyed(t:SurfaceTexture):Boolean {localEngine?.close();if(engine===localEngine)engine=null;localEngine=null;return true}
                             override fun onSurfaceTextureUpdated(t:SurfaceTexture)=Unit
                         }
                     }
-                },modifier=Modifier.fillMaxSize())
+                },modifier=Modifier.fillMaxSize(),update={view->view.fillFrame=fillPreview})
             }
         } else Box(Modifier.fillMaxSize(),contentAlignment=Alignment.Center) {
             Column(horizontalAlignment=Alignment.CenterHorizontally,modifier=Modifier.padding(24.dp)) {
@@ -195,12 +176,18 @@ import kotlinx.coroutines.delay
                 else TextButton(onClick={sourceList=catalog.discover();panel="camera"}){Text("Choose camera")}
             }
         }
-        if(grid) Canvas(Modifier.fillMaxSize()) {
+        if(grid) previewGeometry?.let{g->Canvas(Modifier.fillMaxSize()) {
+            val left=g.left.coerceIn(0f,size.width)
+            val right=(g.left+g.contentWidth).coerceIn(0f,size.width)
+            val top=g.top.coerceIn(0f,size.height)
+            val bottom=(g.top+g.contentHeight).coerceIn(0f,size.height)
             for(i in 1..2) {
-                drawLine(Color.White.copy(alpha=.32f),Offset(size.width*i/3,0f),Offset(size.width*i/3,size.height))
-                drawLine(Color.White.copy(alpha=.32f),Offset(0f,size.height*i/3),Offset(size.width,size.height*i/3))
+                val x=left+(right-left)*i/3
+                val y=top+(bottom-top)*i/3
+                drawLine(Color.White.copy(alpha=.32f),Offset(x,top),Offset(x,bottom))
+                drawLine(Color.White.copy(alpha=.32f),Offset(left,y),Offset(right,y))
             }
-        }
+        }}
         focusPoint?.let { point ->
             Canvas(Modifier.fillMaxSize()){
                 val side=64.dp.toPx()
@@ -301,6 +288,10 @@ import kotlinx.coroutines.delay
                 }}
             } else {
                 if(mode==CaptureMode.NIGHT) Text(if(source?.usb==null && source!=null && catalog.extension(source)) "Uses the device's night extension." else "Four-frame noise reduction. Keep the camera still.",style=MaterialTheme.typography.bodySmall)
+                Row(verticalAlignment=Alignment.CenterVertically){
+                    Column(Modifier.weight(1f)){Text("Fill viewfinder");Text("Off shows the entire stream; on crops edges to fill the screen.",style=MaterialTheme.typography.bodySmall)}
+                    Switch(fillPreview,{fillPreview=it;focusPoint=null;prefs.edit().putBoolean("fillPreview",it).apply()})
+                }
                 Row(verticalAlignment=Alignment.CenterVertically){Text("Composition grid",Modifier.weight(1f));Switch(grid,{grid=it;prefs.edit().putBoolean("grid",it).apply()})}
                 if(mode==CaptureMode.VIDEO) Row(verticalAlignment=Alignment.CenterVertically){Text("Record microphone audio",Modifier.weight(1f));Switch(audio,{audio=it;prefs.edit().putBoolean("audio",it).apply()})}
                 if(ready && !focusCapabilities.auto && !focusCapabilities.manual)
