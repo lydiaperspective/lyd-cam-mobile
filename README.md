@@ -202,9 +202,12 @@ your own runner and publish a signed release to a writable Forgejo repository.
    with a standalone APK (`lyd-cam-v<VERSION>-universal.apk`) and
    `SHA256SUMS.txt`. Obtainium cannot track workflow artifacts alone.
 4. On the Android device, open Obtainium → **Add App**, enter the repository
-   URL, e.g. `https://forgejo.example.org/lydiaperspective/lyd-cam-mobile`
-   (replace the host and owner with your instance's actual values). In
-   **Override Source**, select **ForgeJo (Codeberg)** for a self-hosted host.
+   URL:
+
+   **[https://forgejo.taild6fd2b.ts.net/lydiaperspective/lyd-cam-mobile](https://forgejo.taild6fd2b.ts.net/lydiaperspective/lyd-cam-mobile)**
+
+   In **Override Source**, select **ForgeJo (Codeberg)**. This Forgejo instance
+   is accessible through Tailscale; connect your device to the authorized tailnet.
    Leave prereleases disabled for stable updates, then add the app.
 5. If the repo is private or the server requires login, use Obtainium 1.6.16
    or newer. In Forgejo, go to **User Settings → Applications** and create
