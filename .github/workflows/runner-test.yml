@@ -1,0 +1,16 @@
+name: Runner Test (CachyOS)
+on:
+  workflow_dispatch:
+permissions: {}
+jobs:
+  ping:
+    if: github.ref == 'refs/heads/main'
+    runs-on: lyd-cachyos
+    timeout-minutes: 2
+    steps:
+      - name: Confirm runner assignment
+        shell: bash
+        run: |
+          printf 'LYD CachyOS runner picked up this job.\n'
+          printf 'Runner OS: %s\n' "$RUNNER_OS"
+          printf 'Runner architecture: %s\n' "$RUNNER_ARCH"
