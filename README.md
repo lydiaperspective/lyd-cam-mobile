@@ -183,6 +183,63 @@ https://github.com/lydiaperspective/lyd-cam-mobile
 
 Application ID: `com.lyd.cam`. The separate debug app (`com.lyd.cam.debug`) does not replace the signed release; use the original lyd-dev keystore for an update-compatible local release.
 
+### Obtainium via a self-hosted Forgejo instance
+
+You can use your Forgejo server as an alternative to GitHub Releases. Build on
+your own runner and publish a signed release to a writable Forgejo repository.
+
+1. In Forgejo, enable Actions under **Settings → Units → Overview**. Run
+   **Runner Test (Forgejo)**, then **Android CI (Forgejo)** to verify the runner.
+   Add the original Android signing secrets listed above under **Settings →
+   Actions → Secrets** (not Variables).
+2. Run **Actions → Signed Android release (Forgejo) → Run workflow** on
+   `main`. Choose a new semantic version (e.g. `v0.1.4` if it has not already
+   been used) or leave the tag blank to use `release-version.txt`. Set
+   `publish=yes` to publish a release to Forgejo. Publishing requires a
+   writable Forgejo repository, Releases enabled and a job token allowed to
+   create releases. For a first test, use `publish=no` to get a signed artifact.
+3. Verify the release appears in the Forgejo repository's **Releases** tab
+   with a standalone APK (`lyd-cam-v<VERSION>-universal.apk`) and
+   `SHA256SUMS.txt`. Obtainium cannot track workflow artifacts alone.
+4. On the Android device, open Obtainium → **Add App**, enter the repository
+   URL, e.g. `https://forgejo.example.org/lydiaperspective/lyd-cam-mobile`
+   (replace the host and owner with your instance's actual values). In
+   **Override Source**, select **ForgeJo (Codeberg)** for a self-hosted host.
+   Leave prereleases disabled for stable updates, then add the app.
+5. If the repo is private or the server requires login, use Obtainium 1.6.16
+   or newer. In Forgejo, go to **User Settings → Applications** and create
+   an access token limited to the intended repositories with `read:repository`
+   permission; no write scopes or signing secrets are needed. Enter it in
+   Obtainium's Forgejo token field/settings. Keep the token private.
+6. For a private Tailscale deployment, keep Tailscale connected on the
+   Android device when checking for updates or downloading APKs.
+
+The signed app's package ID remains `com.lyd.cam`. The original `lyd-dev`
+certificate and an increasing Android version code allow an installed GitHub-
+distributed version to update in place from Forgejo. Edit or replace the
+Obtainium tracking source rather than uninstalling the app; uninstalling
+would remove app-private photos and catalog data.
+
+#### GitHub pull mirrors and release availability
+
+A pull mirror fetches commits, branches and tags periodically, not immediately
+after each GitHub push. In Forgejo, use **Settings → Repository → Mirror
+Settings → Synchronize Now** to queue an immediate sync, or set a shorter
+interval such as `10m` if permitted by the administrator. Forgejo 17's default
+mirror interval is 8 hours, with a default minimum of 10 minutes and a mirror
+queue check every 10 minutes. See [Forgejo mirror documentation](https://forgejo.org/docs/v17.0/user/repo-mirror/)
+and [mirror server settings](https://forgejo.org/docs/v17.0/admin/config-cheat-sheet/#mirror-mirror).
+
+Pull mirroring does not continuously copy GitHub Release APK assets or Actions
+secrets. If a read-only mirror cannot publish, create a separate writable
+Forgejo repository for local releases; converting the mirror would stop
+automatic pull synchronization. Do not enable push mirroring over an actively
+developed GitHub repository without understanding its force-push behavior.
+
+See [Obtainium app-tracking documentation](https://wiki.obtainium.imranr.dev/app_tracking/)
+and [Forgejo access token scopes](https://forgejo.org/docs/v17.0/user/authentication/token-scope/)
+for details.
+
 ## Immich storage provider (v0.1.2)
 
 Settings → Storage providers → Immich accepts your server URL (including a
