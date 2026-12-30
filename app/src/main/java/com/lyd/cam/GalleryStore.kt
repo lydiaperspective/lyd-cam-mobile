@@ -86,7 +86,7 @@ object GalleryRules {
     }.getOrDefault(false)
 }
 
-class GalleryStore(private val context: Context) : SQLiteOpenHelper(context, "gallery.db", null, 2) {
+class GalleryStore(private val context: Context) : SQLiteOpenHelper(context, "gallery.db", null, 3) {
     private val root = File(context.filesDir, "Library").apply { mkdirs() }
     private val prefs = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
     override fun onConfigure(db: SQLiteDatabase) { db.setForeignKeyConstraintsEnabled(true) }
@@ -96,12 +96,19 @@ class GalleryStore(private val context: Context) : SQLiteOpenHelper(context, "ga
         db.execSQL("CREATE INDEX album_dates ON assets(albumId,date DESC)")
         db.execSQL("CREATE INDEX imported_hash ON assets(sha256) WHERE importedAt > 0")
         db.execSQL("INSERT INTO albums(id,title,kind,dir) VALUES('camera','Camera','STANDARD','Camera')")
+        createRemoteTables(db)
+    }
+    private fun createRemoteTables(db:SQLiteDatabase){
+        db.execSQL("CREATE TABLE remote_albums(albumId TEXT PRIMARY KEY REFERENCES albums(id) ON DELETE CASCADE,provider TEXT NOT NULL,connectionId TEXT NOT NULL,remoteId TEXT,automatic INTEGER NOT NULL DEFAULT 0,lastSync INTEGER NOT NULL DEFAULT 0,lastError TEXT NOT NULL DEFAULT '')")
+        db.execSQL("CREATE TABLE remote_assets(assetId TEXT PRIMARY KEY REFERENCES assets(id) ON DELETE CASCADE,provider TEXT NOT NULL,connectionId TEXT NOT NULL,remoteId TEXT NOT NULL,remoteAlbumId TEXT NOT NULL,sha256 TEXT NOT NULL,sha1 TEXT NOT NULL,bytes INTEGER NOT NULL,backedAt INTEGER NOT NULL,verifiedAt INTEGER NOT NULL DEFAULT 0)")
+        db.execSQL("CREATE INDEX remote_asset_connection ON remote_assets(connectionId)")
     }
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if(oldVersion < 2) {
             db.execSQL("ALTER TABLE assets ADD COLUMN sha256 TEXT")
             db.execSQL("CREATE INDEX imported_hash ON assets(sha256) WHERE importedAt > 0")
         }
+        if(oldVersion<3)createRemoteTables(db)
     }
     fun albums(): List<Album> = readableDatabase.rawQuery("SELECT id,title,kind,dir,lockKind,secret,minutes FROM albums ORDER BY rowid DESC", null).use { c ->
         buildList { while(c.moveToNext()) add(Album(c.getString(0),c.getString(1),AlbumKind.valueOf(c.getString(2)),c.getString(3),LockKind.valueOf(c.getString(4)),c.getString(5),c.getInt(6))) }
@@ -115,7 +122,7 @@ class GalleryStore(private val context: Context) : SQLiteOpenHelper(context, "ga
                 if(c.isNull(8)) null else c.getString(8),if(c.isNull(9)) null else c.getString(9))) }
         }
     fun assets(album: String): List<Asset> = readAssets("albumId=?", arrayOf(album))
-    private fun asset(id: String): Asset? = readAssets("id=?",arrayOf(id)).firstOrNull()
+    fun asset(id: String): Asset? = readAssets("id=?",arrayOf(id)).firstOrNull()
     private fun importedAssets(): List<Asset> = readAssets("importedAt > 0")
     fun file(asset: Asset) = File(root, asset.path)
     fun create(title: String, kind: AlbumKind, importDate: LocalDate? = null): Album {
@@ -140,6 +147,7 @@ class GalleryStore(private val context: Context) : SQLiteOpenHelper(context, "ga
             put("lockKind",lock.name); put("minutes",minutes)
             put("secret",if(lock == LockKind.PASSWORD) GalleryRules.passwordHash(password) else "")
         },"id=?",arrayOf(id))
+        if(lock!=LockKind.NONE)writableDatabase.update("remote_albums",ContentValues().apply{put("automatic",0)},"albumId=?",arrayOf(id))
     }
     fun deleteAlbum(id: String) {
         val album = requireNotNull(album(id))
@@ -158,7 +166,8 @@ class GalleryStore(private val context: Context) : SQLiteOpenHelper(context, "ga
         val safe = GalleryRules.safeName(name)
         val base = safe.substringBeforeLast('.',safe); val ext = safe.substringAfterLast('.', "")
         var result = File(directory,safe); var n = 1
-        while(result.exists()) { result = File(directory, "${base}_${n++}" + if(ext.isNotEmpty()) ".$ext" else "") }
+        fun reserved(f:File)=readableDatabase.rawQuery("SELECT 1 FROM assets WHERE path=?",arrayOf(f.relativeTo(root).path)).use{it.moveToFirst()}
+        while(result.exists() || reserved(result)) { result = File(directory, "${base}_${n++}" + if(ext.isNotEmpty()) ".$ext" else "") }
         return result
     }
     private fun add(album: Album, f: File, kind: FileKind, date: Long, importedAt: Long, source: String, hash: String? = null): Asset {
@@ -186,6 +195,7 @@ class GalleryStore(private val context: Context) : SQLiteOpenHelper(context, "ga
             add(album,f,if(raw) FileKind.RAW else FileKind.of(f.name)!!,time,0,name)
         } catch(t: Throwable) { f.delete(); throw t }
         finally { temp.delete() }
+        runCatching{BackupScheduler.kickIfNeeded(context,this,album.id)}
         val external = prefs.getString("captureFolder",null)
         if (external != null) {
             var document: DocumentFile? = null
@@ -205,6 +215,14 @@ class GalleryStore(private val context: Context) : SQLiteOpenHelper(context, "ga
             File(root,target.directory + "/%04d/%02d/%02d".format(java.util.Locale.ROOT,d.year,d.monthValue,d.dayOfMonth))
         } else File(root,target.directory)
         val f = destination(subdir,asset.name)
+        if(!source.isFile) {
+            check(remoteAsset(asset.id)?.verifiedAt?.let{it>0}==true){"Original is missing"}
+            check(writableDatabase.update("assets",ContentValues().apply{
+                put("albumId",target.id);put("path",f.relativeTo(root).path);put("name",f.name)
+            },"id=?",arrayOf(asset.id))==1)
+            runCatching{BackupScheduler.kickIfNeeded(context,this,target.id)}
+            return
+        }
         // Copy, verify and index before deleting the previous physical original.
         try {
             source.copyTo(f)
@@ -214,6 +232,7 @@ class GalleryStore(private val context: Context) : SQLiteOpenHelper(context, "ga
             },"id=?",arrayOf(asset.id)) == 1)
         } catch(t: Throwable) { f.delete(); throw t }
         source.delete()
+        runCatching{BackupScheduler.kickIfNeeded(context,this,target.id)}
     }
     fun scan(tree: Uri): List<ImportCandidate> {
         val rootDoc = requireNotNull(DocumentFile.fromTreeUri(context,tree))
@@ -254,8 +273,9 @@ class GalleryStore(private val context: Context) : SQLiteOpenHelper(context, "ga
         val byHash = mutableMapOf<String,MutableList<Asset>>()
         for(a in importedAssets()) {
             val f=file(a)
-            if(!f.isFile) continue
-            val hash=a.sha256 ?: runCatching {
+            val remote=remoteAsset(a.id)
+            if(!f.isFile && (remote==null || remote.verifiedAt<=0))continue
+            val hash=a.sha256 ?: remote?.sha256 ?: runCatching {
                 f.inputStream().use(GalleryRules::hash).also { value ->
                     writableDatabase.update("assets",ContentValues().apply{put("sha256",value)},"id=?",arrayOf(a.id))
                 }
@@ -271,7 +291,8 @@ class GalleryStore(private val context: Context) : SQLiteOpenHelper(context, "ga
                 val hash = requireNotNull(context.contentResolver.openInputStream(item.uri)).use(GalleryRules::hash)
                 val matches=verified.getOrPut(hash) {
                     byHash[hash].orEmpty().filter { a ->
-                        runCatching { file(a).inputStream().use(GalleryRules::hash)==hash }.getOrDefault(false)
+                        if(file(a).isFile)runCatching { file(a).inputStream().use(GalleryRules::hash)==hash }.getOrDefault(false)
+                        else remoteAsset(a.id)?.let{it.verifiedAt>0&&it.sha256==hash}==true
                     }.map{it.id}
                 }
                 entries.add(PlannedFile(item,hash,matches,!seen.add(hash),byHash[hash].orEmpty().filter{it.id in matches}.map{it.albumId}.toSet()))
@@ -286,7 +307,9 @@ class GalleryStore(private val context: Context) : SQLiteOpenHelper(context, "ga
      * Never replace a different file just because it shares a name. */
     private fun replaceOriginal(asset: Asset, staged: File, hash: String) {
         val current=file(asset)
-        check(current.isFile && current.inputStream().use(GalleryRules::hash)==hash) { "Existing original changed; rescan the card" }
+        if(current.isFile)check(current.inputStream().use(GalleryRules::hash)==hash) { "Existing original changed; rescan the card" }
+        else check(remoteAsset(asset.id)?.let{it.verifiedAt>0&&it.sha256==hash}==true){"Existing original is missing"}
+        check(current.parentFile?.let{it.exists()||it.mkdirs()}==true)
         val pending=File.createTempFile(".reimport-",".pending",requireNotNull(current.parentFile))
         try {
             FileOutputStream(pending).use{out->staged.inputStream().use{it.copyTo(out)};out.fd.sync()}
@@ -337,7 +360,94 @@ class GalleryStore(private val context: Context) : SQLiteOpenHelper(context, "ga
             } catch(e:Exception){failures.add("${item.name}: ${e.message}")}
             finally {progress(i+1,plan.entries.size)}
         }
+        destinationAlbum?.let{ a -> runCatching{BackupScheduler.afterImport(context,this,a.id)} }
         return ImportResult(destinationAlbum?.id,successes,failures,skipped,overwritten)
+    }
+    fun remoteAlbum(albumId:String):RemoteAlbumLink?=readableDatabase.rawQuery(
+        "SELECT albumId,provider,connectionId,remoteId,automatic,lastSync,lastError FROM remote_albums WHERE albumId=?",arrayOf(albumId)).use{c->
+        if(!c.moveToFirst())null else RemoteAlbumLink(c.getString(0),c.getString(1),c.getString(2),if(c.isNull(3))null else c.getString(3),c.getInt(4)!=0,c.getLong(5),c.getString(6))
+    }
+    fun remoteAsset(assetId:String):RemoteAssetLink?=readableDatabase.rawQuery(
+        "SELECT assetId,provider,connectionId,remoteId,remoteAlbumId,sha256,sha1,bytes,backedAt,verifiedAt FROM remote_assets WHERE assetId=?",arrayOf(assetId)).use{c->
+        if(!c.moveToFirst())null else RemoteAssetLink(c.getString(0),c.getString(1),c.getString(2),c.getString(3),c.getString(4),c.getString(5),c.getString(6),c.getLong(7),c.getLong(8),c.getLong(9))
+    }
+    fun autoBackupAlbums(connectionId:String):List<String> =readableDatabase.rawQuery(
+        "SELECT r.albumId FROM remote_albums r JOIN albums a ON a.id=r.albumId WHERE r.connectionId=? AND r.automatic=1 AND a.lockKind='NONE'",arrayOf(connectionId)
+    ).use{c->buildList{while(c.moveToNext())add(c.getString(0))}}
+    @Synchronized fun ensureRemoteAlbum(albumId:String,connection:ProviderConnection,remoteId:String?=null):RemoteAlbumLink {
+        val existing=remoteAlbum(albumId)
+        if(existing!=null) {
+            check(existing.connectionId==connection.id&&existing.provider==connection.provider){"Gallery belongs to another remote account"}
+            if(remoteId!=null)writableDatabase.update("remote_albums",ContentValues().apply{put("remoteId",remoteId)},"albumId=?",arrayOf(albumId))
+        } else writableDatabase.insertOrThrow("remote_albums",null,ContentValues().apply{
+            put("albumId",albumId);put("provider",connection.provider);put("connectionId",connection.id);put("remoteId",remoteId)
+        })
+        return requireNotNull(remoteAlbum(albumId))
+    }
+    @Synchronized fun automaticBackup(albumId:String,connection:ProviderConnection,enabled:Boolean){
+        if(enabled)check(album(albumId)?.lock==LockKind.NONE){"Locked galleries cannot upload automatically"}
+        ensureRemoteAlbum(albumId,connection)
+        writableDatabase.update("remote_albums",ContentValues().apply{put("automatic",if(enabled)1 else 0)},"albumId=?",arrayOf(albumId))
+    }
+    fun recordSync(albumId:String,error:String){
+        writableDatabase.update("remote_albums",ContentValues().apply{put("lastSync",System.currentTimeMillis());put("lastError",error.take(500))},"albumId=?",arrayOf(albumId))
+    }
+    @Synchronized fun recordRemoteAsset(link:RemoteAssetLink,expectedPath:String){
+        val a=requireNotNull(asset(link.assetId)){"Asset removed while backing up"}
+        check(a.path==expectedPath){"Asset moved; retry backup"}
+        writableDatabase.insertWithOnConflict("remote_assets",null,ContentValues().apply{
+            put("assetId",link.assetId);put("provider",link.provider);put("connectionId",link.connectionId)
+            put("remoteId",link.remoteId);put("remoteAlbumId",link.remoteAlbumId);put("sha256",link.sha256);put("sha1",link.sha1);put("bytes",link.bytes)
+            put("backedAt",link.backedAt);put("verifiedAt",link.verifiedAt)
+        },SQLiteDatabase.CONFLICT_REPLACE).also{check(it!=-1L){"Could not record remote original"}}
+    }
+    fun storageToken():String=readableDatabase.rawQuery(
+        "SELECT (SELECT COUNT(*) FROM remote_assets), (SELECT COALESCE(MAX(backedAt),0) FROM remote_assets), (SELECT COALESCE(MAX(verifiedAt),0) FROM remote_assets), (SELECT COALESCE(MAX(lastSync),0) FROM remote_albums)",null
+    ).use{c->c.moveToFirst();(0..3).joinToString(":"){c.getLong(it).toString()}}
+    fun storageSummary(albumId:String):StorageSummary {
+        var local=0;var remote=0;var offloaded=0;var missing=0;var localBytes=0L;var backedBytes=0L
+        for(a in assets(albumId)){
+            val f=file(a);val link=remoteAsset(a.id)
+            if(f.isFile){local++;localBytes+=f.length()}
+            if(link!=null){remote++;backedBytes+=link.bytes}
+            if(!f.isFile){if(link!=null&&link.verifiedAt>0)offloaded++ else missing++}
+        }
+        return StorageSummary(local,remote,offloaded,missing,localBytes,backedBytes)
+    }
+    fun anyRemoteOnly():Boolean=albums().any{a->assets(a.id).any{!file(it).isFile && remoteAsset(it.id)!=null}}
+    fun hasRemoteLinks():Boolean=readableDatabase.rawQuery("SELECT 1 FROM remote_assets LIMIT 1",null).use{it.moveToFirst()}
+    @Synchronized fun forgetRemoteLinks(){
+        check(!anyRemoteOnly()){"Restore all remote-only originals before disconnecting or changing account"}
+        val db=writableDatabase;db.beginTransaction()
+        try{db.delete("remote_assets",null,null);db.delete("remote_albums",null,null);db.setTransactionSuccessful()}finally{db.endTransaction()}
+    }
+    /** The server original must have been downloaded and byte-verified first. Persist proof
+     * before removing the local copy so a crash never leaves an untracked remote original. */
+    @Synchronized fun offloadVerified(assetId:String,expected:RemoteAssetLink,proof:ContentDigest):Long{
+        val a=requireNotNull(asset(assetId));val link=requireNotNull(remoteAsset(assetId))
+        check(link.remoteId==expected.remoteId&&link.connectionId==expected.connectionId&&link.sha256==expected.sha256)
+        check(StorageRules.verified(link.sha256,link.bytes,proof)){"Remote bytes failed verification"}
+        val f=file(a)
+        if(!f.isFile)return 0
+        val local=f.inputStream().use(StorageRules::digest)
+        check(StorageRules.verified(link.sha256,link.bytes,local)){"Local original changed"}
+        check(writableDatabase.update("remote_assets",ContentValues().apply{put("verifiedAt",System.currentTimeMillis())},"assetId=?",arrayOf(assetId))==1)
+        check(f.delete()){"Could not remove local original"}
+        return local.bytes
+    }
+    @Synchronized fun restoreVerified(assetId:String,expected:RemoteAssetLink,staged:File){
+        val a=requireNotNull(asset(assetId));val link=requireNotNull(remoteAsset(assetId))
+        check(link.remoteId==expected.remoteId&&link.connectionId==expected.connectionId&&link.sha256==expected.sha256)
+        check(StorageRules.verified(link.sha256,link.bytes,staged.inputStream().use(StorageRules::digest))){"Downloaded original failed verification"}
+        val f=file(a)
+        if(f.isFile){check(StorageRules.verified(link.sha256,link.bytes,f.inputStream().use(StorageRules::digest))){"Local original already exists with different content"};return}
+        val dir=requireNotNull(f.parentFile);check(dir.exists()||dir.mkdirs())
+        val pending=File.createTempFile(".restore-",".pending",dir)
+        try{
+            FileOutputStream(pending).use{out->staged.inputStream().use{it.copyTo(out)};out.fd.sync()}
+            check(StorageRules.verified(link.sha256,link.bytes,pending.inputStream().use(StorageRules::digest)))
+            Files.move(pending.toPath(),f.toPath(),StandardCopyOption.ATOMIC_MOVE)
+        }finally{pending.delete()}
     }
     /** Revalidate both source and stored original immediately before deleting any SD file. */
     @Synchronized fun deleteImportedSources(result: ImportResult): Pair<Int,List<String>> {

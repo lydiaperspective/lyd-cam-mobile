@@ -20,6 +20,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -32,6 +34,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
@@ -42,13 +45,15 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.exifinterface.media.ExifInterface
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.time.LocalDate
 
-private data class AlbumSummary(val album:Album,val count:Int,val recent:List<Asset>)
+private data class AlbumSummary(val album:Album,val count:Int,val recent:List<Asset>,val storage:StorageSummary?)
 private fun thumb(file:File,kind:FileKind,limit:Int):Bitmap? = runCatching {
     if(kind==FileKind.VIDEO) {
         val retriever=MediaMetadataRetriever()
@@ -78,18 +83,59 @@ private fun thumb(file:File,kind:FileKind,limit:Int):Bitmap? = runCatching {
 }.getOrNull()
 
 @Composable private fun AssetImage(store:GalleryStore,asset:Asset,modifier:Modifier,large:Boolean=false) {
-    val bitmap by produceState<Bitmap?>(null,asset.id,asset.path,large) {
-        value=withContext(Dispatchers.IO){thumb(store.file(asset),asset.kind,if(large)1800 else 320)}
+    val context=LocalContext.current.applicationContext
+    val local=store.file(asset).isFile
+    val link=if(local)null else store.remoteAsset(asset.id)
+    var retry by remember(asset.id){mutableIntStateOf(0)}
+    val bitmap by produceState<Bitmap?>(null,asset.id,asset.path,large,local,link?.remoteId,retry) {
+        value=withContext(Dispatchers.IO){runCatching{
+            if(local)thumb(store.file(asset),asset.kind,if(large)1800 else 320)
+            else link?.let{RemoteMediaCache.bitmap(context,it,large)}
+        }.getOrNull()}
     }
     Box(modifier.background(MaterialTheme.colorScheme.surfaceVariant),contentAlignment=Alignment.Center) {
         val b=bitmap
         if(b!=null) Image(b.asImageBitmap(),asset.name,Modifier.fillMaxSize(),contentScale=if(large)ContentScale.Fit else ContentScale.Crop)
         else Column(horizontalAlignment=Alignment.CenterHorizontally) {
-            Icon(if(asset.kind==FileKind.VIDEO)Icons.Default.Videocam else Icons.Default.Image,null)
+            Icon(if(!local)Icons.Default.CloudOff else if(asset.kind==FileKind.VIDEO)Icons.Default.Videocam else Icons.Default.Image,null)
             Text(asset.name.substringAfterLast('.').uppercase(),style=MaterialTheme.typography.labelSmall)
+            if(large&&!local&&link!=null)TextButton({retry++}){Text("Retry preview")}
+        }
+        if(!local&&link!=null)Icon(Icons.Default.Cloud,"Remote original",Modifier.align(Alignment.BottomEnd).padding(6.dp),tint=MaterialTheme.colorScheme.primary)
+    }
+}
+@Composable private fun GalleryVideo(store:GalleryStore,asset:Asset,modifier:Modifier){
+    val context=LocalContext.current.applicationContext
+    val local=store.file(asset)
+    var file by remember(asset.id){mutableStateOf<File?>(local.takeIf{it.isFile})}
+    var error by remember(asset.id){mutableStateOf("")}
+    var retry by remember(asset.id){mutableIntStateOf(0)}
+    LaunchedEffect(asset.id,retry){
+        if(local.isFile){file=local;return@LaunchedEffect}
+        var temporary:File?=null
+        try{
+            error=""
+            withContext(Dispatchers.IO){
+                temporary=RemoteMediaCache.video(context,asset,requireNotNull(store.remoteAsset(asset.id)){"No remote original recorded"})
+            }
+            file=temporary;awaitCancellation()
+        }catch(e:CancellationException){throw e}
+        catch(e:Exception){error=e.message?:"Could not load remote video"}
+        finally{temporary?.delete()}
+    }
+    val current=file
+    if(current!=null)key(current.path){
+        AndroidView(factory={c->VideoView(c).apply{
+            setVideoPath(current.path);setMediaController(MediaController(c).also{it.setAnchorView(this)});setOnPreparedListener{start()}
+        }},modifier=modifier,onReset=null,onRelease={it.stopPlayback()})
+    } else Box(modifier,contentAlignment=Alignment.Center){
+        Column(horizontalAlignment=Alignment.CenterHorizontally){
+            if(error.isBlank()){CircularProgressIndicator();Text("Downloading remote video…")}
+            else{Text(error);TextButton({retry++}){Text("Retry")}}
         }
     }
 }
+
 @OptIn(ExperimentalMaterial3Api::class,ExperimentalFoundationApi::class)
 @Composable fun GalleryScreen(activity:MainActivity,store:GalleryStore,startImport:Boolean,back:()->Unit) {
     val scope=rememberCoroutineScope()
@@ -109,6 +155,13 @@ private fun thumb(file:File,kind:FileKind,limit:Int):Bitmap? = runCatching {
     var password by remember{mutableStateOf("")}
     var error by remember{mutableStateOf("")}
     var working by remember{mutableStateOf(false)}
+    var remoteProgress by remember{mutableStateOf<Triple<Int,Int,String>?>(null)}
+    var remoteResult by remember{mutableStateOf<String?>(null)}
+    val connection=remember{RemoteConnectionStore(activity.applicationContext).connection()}
+    LaunchedEffect(Unit){
+        var token=withContext(Dispatchers.IO){store.storageToken()}
+        while(true){delay(3000);val next=withContext(Dispatchers.IO){store.storageToken()};if(next!=token){token=next;version++}}
+    }
     // Monotonic session-only authorization; never persisted across process restarts.
     val unlocked=remember{mutableStateMapOf<String,Long>()}
     fun allowed(a:Album)=a.lock==LockKind.NONE || (unlocked[a.id] ?: 0)>SystemClock.elapsedRealtime()
@@ -129,7 +182,7 @@ private fun thumb(file:File,kind:FileKind,limit:Int):Bitmap? = runCatching {
     }
     fun closeAlbum() {
         current?.let{if(it.minutes==0) unlocked.remove(it.id)}
-        viewer=null;currentId=null;selected=emptySet()
+        viewer=null;currentId=null;selected=emptySet();dialog=null;remoteResult=null
     }
     val started=Started()
     LaunchedEffect(started){if(!started && current?.lock!=LockKind.NONE && current?.minutes==0)closeAlbum()}
@@ -147,6 +200,28 @@ private fun thumb(file:File,kind:FileKind,limit:Int):Bitmap? = runCatching {
     val allAssets=remember(version,currentId){currentId?.let(store::assets).orEmpty()}
     LaunchedEffect(importView) {
         if(!importView) albums.filter{it.minutes==0&&it.id!=currentId}.forEach{unlocked.remove(it.id)}
+    }
+    fun remoteOperation(action:String){
+        val a=current?:return
+        if(!allowed(a))return
+        dialog=null;working=true;remoteProgress=Triple(0,0,"Preparing…")
+        val authorizedLocked=a.lock!=LockKind.NONE
+        scope.launch{
+            val result=withContext(Dispatchers.IO){runCatching{
+                val progress:(Int,Int,String)->Unit={done,total,name->
+                    scope.launch{remoteProgress=Triple(done,total,name)}
+                }
+                when(action){
+                    "offload"->RemoteSync.offload(activity.applicationContext,store,a.id,authorizedLocked,progress)
+                    "restore"->RemoteSync.restore(activity.applicationContext,store,a.id,progress)
+                    else->RemoteSync.backup(activity.applicationContext,store,a.id,allowLocked=authorizedLocked,progress=progress)
+                }
+            }}
+            working=false;remoteProgress=null;version++
+            val label=when(action){"offload"->"Space freed";"restore"->"Restored";else->"Backup"}
+            val details=result.fold({r->r.message(label)+(if(r.failures.isNotEmpty())"\n\n"+r.failures.take(10).joinToString("\n") else "")},{it.message?:"Operation failed"})
+            if(currentId==a.id&&allowed(a))remoteResult=details else notify("Storage operation finished")
+        }
     }
     fun navigateBack(){
         if(working)return
@@ -170,6 +245,7 @@ private fun thumb(file:File,kind:FileKind,limit:Int):Bitmap? = runCatching {
                     IconButton({dialog="create"}){Icon(Icons.Default.CreateNewFolder,"New gallery")}
                     IconButton({importView=true}){Icon(Icons.Default.SdCard,"Import SD card")}
                 } else if(viewer==null && current!=null && selected.isEmpty() && allowed(current)) {
+                    if(connection!=null)IconButton({dialog="storage"}){Icon(Icons.Default.Cloud,"Immich storage")}
                     IconButton({dialog="rename"}){Icon(Icons.Default.Edit,"Rename gallery")}
                     IconButton({dialog="lock"}){Icon(if(current.lock==LockKind.NONE)Icons.Default.LockOpen else Icons.Default.Lock,"Gallery lock")}
                     IconButton({dialog="deleteAlbum"}){Icon(Icons.Default.Delete,"Delete gallery")}
@@ -182,12 +258,13 @@ private fun thumb(file:File,kind:FileKind,limit:Int):Bitmap? = runCatching {
         Column(Modifier.fillMaxSize().padding(padding).padding(horizontal=14.dp)) {
             if(viewer!=null && current!=null && allowed(current)) {
                 val asset=viewer!!
-                if(asset.kind==FileKind.VIDEO) AndroidView(factory={c-> VideoView(c).apply{
-                    setVideoPath(store.file(asset).path);setMediaController(MediaController(c).also{it.setAnchorView(this)});setOnPreparedListener{start()}
-                }},modifier=Modifier.fillMaxWidth().weight(1f))
+                if(asset.kind==FileKind.VIDEO) GalleryVideo(store,asset,Modifier.fillMaxWidth().weight(1f))
                 else AssetImage(store,asset,Modifier.fillMaxWidth().weight(1f),true)
                 Text(asset.name,style=MaterialTheme.typography.titleMedium)
-                Text("${asset.kind} · ${GalleryRules.dateOf(asset.date)} · ${store.file(asset).length()/1024} KiB")
+                val original=store.file(asset)
+                val link=store.remoteAsset(asset.id)
+                Text("${asset.kind} · ${GalleryRules.dateOf(asset.date)} · ${formatBytes(if(original.isFile)original.length() else link?.bytes?:0)}")
+                if(!original.isFile&&link!=null)Text("Immich original · use gallery storage to restore offline access",style=MaterialTheme.typography.bodySmall)
                 if(asset.kind==FileKind.RAW) Text("Embedded preview, when available. The original RAW file is retained unchanged.",style=MaterialTheme.typography.bodySmall)
                 Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(8.dp)) {
                     TextButton(onClick={selected=setOf(asset.id);viewer=null;dialog="move"}){Text("Move")}
@@ -204,7 +281,7 @@ private fun thumb(file:File,kind:FileKind,limit:Int):Bitmap? = runCatching {
                     albums.filter{galleryFilter==null||it.kind==galleryFilter}.map { a ->
                         val assets=if(a.lock==LockKind.NONE)store.assets(a.id) else emptyList()
                         val items=assets.filter{fileFilter==null||it.kind==fileFilter}
-                        AlbumSummary(a,items.size,items.take(3))
+                        AlbumSummary(a,items.size,items.take(3),if(a.lock==LockKind.NONE)store.storageSummary(a.id) else null)
                     }.filter{fileFilter==null||it.count>0||it.album.lock!=LockKind.NONE}
                 }
                 LazyColumn(verticalArrangement=Arrangement.spacedBy(12.dp),contentPadding=PaddingValues(vertical=12.dp)) {
@@ -223,13 +300,18 @@ private fun thumb(file:File,kind:FileKind,limit:Int):Bitmap? = runCatching {
                                     s.recent.forEach{AssetImage(store,it,Modifier.weight(1f).height(105.dp).clip(RoundedCornerShape(8.dp)))}
                                     repeat(3-s.recent.size){Spacer(Modifier.weight(1f))}
                                 }
-                                if(s.album.lock==LockKind.NONE)Text("${s.count} files",style=MaterialTheme.typography.labelMedium,modifier=Modifier.padding(top=7.dp))
+                                if(s.album.lock==LockKind.NONE)Text("${s.count} files · ${s.storage?.label ?: "Local only"}",style=MaterialTheme.typography.labelMedium,modifier=Modifier.padding(top=7.dp))
                             }
                         }
                     }
                     if(summaries.isEmpty()) item{Text("No matching galleries",Modifier.padding(24.dp))}
                 }
             } else if(allowed(current)) {
+                if(connection!=null){
+                    val storage=remember(version,currentId){store.storageSummary(current.id)}
+                    ListItem(headlineContent={Text(storage.label)},supportingContent={Text("${formatBytes(storage.localBytes)} local · ${storage.backed} backed up")},
+                        leadingContent={Icon(Icons.Default.Cloud,null)},modifier=Modifier.clickable{dialog="storage"})
+                }
                 FileFilters(fileFilter){fileFilter=it}
                 val list=allAssets.filter{fileFilter==null||it.kind==fileFilter}
                 if(list.isEmpty()) Text("No files in this gallery",Modifier.padding(24.dp))
@@ -272,7 +354,7 @@ private fun thumb(file:File,kind:FileKind,limit:Int):Bitmap? = runCatching {
     }
     if(dialog=="deleteAlbum"||dialog=="deleteAssets") {
         AlertDialog(onDismissRequest={dialog=null},title={Text(if(dialog=="deleteAlbum")"Delete gallery?" else "Delete selected files?")},
-            text={Text("This permanently removes the originals from the app library. This cannot be undone.")},
+            text={Text("This permanently removes the selected originals and catalog entries from the app library. Any backed-up originals and albums remain on Immich. This cannot be undone in LYD Cam.")},
             confirmButton={TextButton(onClick={
                 val type=dialog;dialog=null;working=true
                 scope.launch {
@@ -314,7 +396,7 @@ private fun thumb(file:File,kind:FileKind,limit:Int):Bitmap? = runCatching {
             if(lock==LockKind.PASSWORD)OutlinedTextField(code,{code=it},label={Text("New password or PIN (6+ characters)")},visualTransformation=PasswordVisualTransformation(),singleLine=true)
             if(lock!=LockKind.NONE) {
                 OutlinedTextField(minutes,{minutes=it.filter(Char::isDigit).take(4)},label={Text("Relock minutes (0 = on close)")},singleLine=true)
-                Text("Timed locks expire after unlocking. All locks reset when the app restarts.",style=MaterialTheme.typography.bodySmall)
+                Text("Timed locks expire after unlocking. All locks reset when the app restarts. Locking disables automatic backup. Existing Immich copies are not protected by this lock.",style=MaterialTheme.typography.bodySmall)
             }
             if(lockError.isNotBlank())Text(lockError,color=MaterialTheme.colorScheme.error)
         }},confirmButton={TextButton(onClick={
@@ -330,7 +412,46 @@ private fun thumb(file:File,kind:FileKind,limit:Int):Bitmap? = runCatching {
             }
         }){Text("Save")}},dismissButton={TextButton({dialog=null}){Text("Cancel")}})
     }
-    if(working&&!importView) AlertDialog(onDismissRequest={},confirmButton={},title={Text("Working…")},text={LinearProgressIndicator(Modifier.fillMaxWidth())})
+    if(dialog=="storage"&&current!=null&&allowed(current)&&connection!=null){
+        val summary=remember(version,currentId){store.storageSummary(current.id)}
+        val mapping=remember(version,currentId){store.remoteAlbum(current.id)}
+        AlertDialog(onDismissRequest={dialog=null},title={Text("Immich storage")},text={
+            Column(Modifier.verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(10.dp)){
+                Text(summary.label,style=MaterialTheme.typography.titleMedium)
+                Text("${summary.local} local · ${summary.backed} backed up · ${summary.remoteOnly} remote-only")
+                Text("${formatBytes(summary.localBytes)} on device")
+                if(summary.missing>0)Text("${summary.missing} originals missing",color=MaterialTheme.colorScheme.error)
+                if(mapping?.lastError?.isNotBlank()==true)Text(mapping.lastError,color=MaterialTheme.colorScheme.error,style=MaterialTheme.typography.bodySmall)
+                if(mapping!=null&&mapping.lastSync>0)Text("Last backup attempt: "+java.text.DateFormat.getDateTimeInstance().format(java.util.Date(mapping.lastSync)),style=MaterialTheme.typography.bodySmall)
+                Row(verticalAlignment=Alignment.CenterVertically){
+                    Column(Modifier.weight(1f)){Text("Automatic backup");Text(if(current.lock!=LockKind.NONE)"Unavailable for locked galleries" else if(!connection.enabled)"Background backup paused in Settings" else "Keep new files backed up",style=MaterialTheme.typography.bodySmall)}
+                    Switch(mapping?.automatic==true,{enabled->
+                        runCatching{store.automaticBackup(current.id,connection,enabled);if(enabled)BackupScheduler.kick(activity.applicationContext)}
+                            .onFailure{notify(it.message?:"Could not update backup")};version++
+                    },enabled=current.lock==LockKind.NONE)
+                }
+                if(current.lock!=LockKind.NONE)Text("Manual backup uploads originals outside the app's gallery lock.",style=MaterialTheme.typography.bodySmall)
+                Button(onClick={if(current.lock!=LockKind.NONE)dialog="backup" else remoteOperation("backup")},modifier=Modifier.fillMaxWidth()){Text("Back up now")}
+                OutlinedButton(onClick={dialog="offload"},enabled=summary.local>0,modifier=Modifier.fillMaxWidth()){Text("Move to Immich / free space")}
+                OutlinedButton(onClick={remoteOperation("restore")},enabled=summary.remoteOnly>0,modifier=Modifier.fillMaxWidth()){Text("Make available offline")}
+            }
+        },confirmButton={TextButton({dialog=null}){Text("Done")}})
+    }
+    if((dialog=="offload"||dialog=="backup")&&current!=null&&allowed(current)){
+        val offload=dialog=="offload"
+        AlertDialog(onDismissRequest={dialog=null},title={Text(if(offload)"Free up device space?" else "Back up locked gallery?")},
+            text={Text(if(offload)"Each original will be uploaded and downloaded for SHA-256 verification before its local copy is removed. Failed files stay on the device. You can still view the gallery online and restore originals later. Keep a separate Immich server backup." else "Immich originals are not protected by LYD Cam's gallery lock. Continue only if the server account is trusted.")},
+            confirmButton={TextButton({remoteOperation(if(offload)"offload" else "backup")}){Text("Continue")}},dismissButton={TextButton({dialog="storage"}){Text("Cancel")}})
+    }
+    if(remoteResult!=null)AlertDialog(onDismissRequest={remoteResult=null},title={Text("Storage result")},text={Text(remoteResult!!,Modifier.verticalScroll(rememberScrollState()))},confirmButton={TextButton({remoteResult=null}){Text("Done")}})
+    if(working&&!importView) AlertDialog(onDismissRequest={},confirmButton={},title={Text("Working…")},text={
+        val progress=remoteProgress
+        Column(verticalArrangement=Arrangement.spacedBy(8.dp)){
+            if(progress!=null&&progress.second>0){LinearProgressIndicator(progress={progress.first.toFloat()/progress.second},modifier=Modifier.fillMaxWidth());Text("${progress.first} / ${progress.second} files")}
+            else LinearProgressIndicator(Modifier.fillMaxWidth())
+            if(progress!=null)Text(if(current!=null&&allowed(current))progress.third else "Storage operation in progress")
+        }
+    })
 }
 
 @Composable private fun FileFilters(filter:FileKind?,change:(FileKind?)->Unit) {

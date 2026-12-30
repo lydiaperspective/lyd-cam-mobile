@@ -10,8 +10,8 @@ android {
         applicationId = "com.lyd.cam"
         minSdk = 30
         targetSdk = 35
-        versionCode = providers.gradleProperty("releaseVersionCode").orNull?.toInt() ?: 1001
-        versionName = providers.gradleProperty("releaseVersionName").orNull ?: "0.1.1"
+        versionCode = providers.gradleProperty("releaseVersionCode").orNull?.toInt() ?: 1002
+        versionName = providers.gradleProperty("releaseVersionName").orNull ?: "0.1.2"
     }
     signingConfigs {
         if (System.getenv("ANDROID_KEYSTORE_PATH") != null) {
@@ -49,6 +49,7 @@ dependencies {
     implementation("androidx.documentfile:documentfile:1.0.1")
     implementation("androidx.exifinterface:exifinterface:1.3.7")
     implementation("androidx.biometric:biometric:1.1.0")
+    implementation("androidx.work:work-runtime-ktx:2.10.0")
     implementation("com.herohan:UVCAndroid:1.0.13")
     testImplementation("junit:junit:4.13.2")
 }

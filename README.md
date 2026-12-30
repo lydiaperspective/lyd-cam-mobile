@@ -44,8 +44,66 @@ In **Settings → Secrets and variables → Actions → New repository secret**,
 
 The alternate `ANDROID_SIGNING_KEYSTORE_BASE64`, `ANDROID_SIGNING_STORE_PASSWORD`, `ANDROID_SIGNING_KEY_ALIAS` and `ANDROID_SIGNING_KEY_PASSWORD` conventions are also accepted. Never commit secrets or keystores.
 
-Run **Actions → Signed Android release (Obtainium) → Run workflow** on main with tag `v0.1.1`, push a new semver tag, or bump `release-version.txt` on main for an automatic signed release. The workflow tests/lints, signs, verifies the APK, publishes a universal APK and SHA256SUMS.txt to GitHub Releases. Semantic versions map to monotonic Android version codes. Increment versions for subsequent releases. Add this URL to Obtainium:
+Run **Actions → Signed Android release (Obtainium) → Run workflow** on main with tag `v0.1.2`, push a new semver tag, or bump `release-version.txt` on main for an automatic signed release. The workflow tests/lints, signs, verifies the APK, publishes a universal APK and SHA256SUMS.txt to GitHub Releases. Semantic versions map to monotonic Android version codes. Increment versions for subsequent releases. Add this URL to Obtainium:
 
 https://github.com/lydiaperspective/lyd-cam-mobile
 
 Application ID: `com.lyd.cam`. Do not install the debug APK first if you want to later update directly using the signed release (different signatures).
+
+## Immich storage provider (v0.1.2)
+
+Settings → Storage providers → Immich accepts your server URL (including a
+Tailscale HTTPS service or local LAN address) and an API key from your Immich
+account. Use a dedicated key with account/server read, asset upload/read/view/
+download, and album read/create/add-asset permissions. No server delete
+permission is needed. The key is encrypted using Android Keystore; HTTPS is
+required by default. HTTP requires explicitly enabling the insecure connection
+option. System-trusted TLS certificates are required.
+
+Open a gallery and tap the cloud icon to access its storage controls:
+
+- **Back up now:** upload original photos, RAW files and videos, and add them to
+  a private Immich album linked to that local gallery. Existing matching assets
+  are reused through Immich's duplicate detection. Originals stay on the device.
+- **Automatic backup:** per-gallery opt-in, only for unlocked galleries. Settings
+  control unmetered networks, charging, pausing, and enabling new SD import
+  galleries automatically. Android WorkManager schedules work when constraints
+  are met and periodically (approximately 15 minutes or later); batches continue
+  on later runs. Manual operations are not constrained by those preferences.
+- **Move to Immich / free space:** after confirmation, each original is uploaded
+  if needed, read back in full, and its SHA-256 and size verified against the
+  local original. Only then is its local copy removed. Failures leave originals
+  on-device. The app keeps its catalog and remote IDs.
+- **Make available offline:** downloads originals and verifies them before
+  restoring the local files. Remote-only photos and RAW previews use Immich
+  previews with a bounded private cache; remote-only videos download a verified
+  temporary original for playback. RAW originals are not converted.
+- **Disconnect:** requires restoring any remote-only files first. Deleting
+  galleries/files in LYD Cam does not delete the corresponding Immich albums
+  or assets. Gallery locks prevent automatic uploads but cannot protect copies
+  already on the server.
+
+The provider contract and database mappings are separate from the gallery UI
+and editing metadata, so future providers and RAW processing can use verified
+original files. The first implementation is one-way backup plus remote access
+and restore, not two-way reconciliation, importing pre-existing server albums,
+cross-device catalog sync or server-side deletion. Local renames/moves do not
+remove old server album memberships or rename existing server albums. A gallery
+may contain a mixture of local and remote-only files. Keep an independent
+backup of your Immich library and database.
+
+### Device/server validation checklist
+
+Before moving irreplaceable originals, test with a disposable gallery:
+1. Connect with a dedicated key, then back up a JPEG, Canon CR2 and video.
+2. Repeat backup; confirm no duplicate originals are created and the private
+   album contains all assets.
+3. Try moving the gallery when the server is unreachable; confirm files remain
+   local. Reconnect, complete offload, open remote previews/video and restore
+   offline; compare SHA-256 hashes with the original SD files.
+4. Verify disconnect/change of server is blocked while remote-only files exist.
+5. Verify a locked gallery does not auto-upload; confirm manual upload requires
+   authentication and an explicit warning. Check auto-backup constraints and
+   the import-date gallery setting.
+6. Delete a disposable remote-only gallery in LYD Cam; confirm its Immich
+   originals remain on the server.

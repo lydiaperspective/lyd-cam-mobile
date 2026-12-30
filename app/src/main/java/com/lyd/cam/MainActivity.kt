@@ -26,6 +26,8 @@ class MainActivity : FragmentActivity() {
         WindowCompat.setDecorFitsSystemWindows(window,false)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         val gallery=GalleryStore(applicationContext)
+        if(RemoteConnectionStore(applicationContext).connection()!=null)runCatching{BackupScheduler.configure(applicationContext)}
+        cacheDir.listFiles()?.filter{it.name.startsWith("remote-video-")&&System.currentTimeMillis()-it.lastModified()>24*60*60_000L}?.forEach{it.delete()}
         setContent {
             MaterialTheme(colorScheme=darkColorScheme(
                 primary=Color(0xFFBDEBDE),onPrimary=Color(0xFF14382E),secondary=Color(0xFFB2CCC3),
@@ -43,7 +45,7 @@ class MainActivity : FragmentActivity() {
                 Surface(Modifier.fillMaxSize(),color=MaterialTheme.colorScheme.background) {
                     when(page) {
                         "camera" -> CameraScreen(this,gallery,openGallery={ import -> startImport=import;page="gallery" },openSettings={page="settings"})
-                        "settings" -> SettingsScreen(this){page="camera"}
+                        "settings" -> SettingsScreen(this,gallery){page="camera"}
                         else -> GalleryScreen(this,gallery,startImport){page="camera"}
                     }
                 }
