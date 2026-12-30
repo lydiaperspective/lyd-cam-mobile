@@ -4,16 +4,29 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      runner:
+        description: Build runner
+        required: true
+        type: choice
+        default: github-hosted
+        options:
+          - github-hosted
+          - cachyos
 permissions:
   contents: read
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.ref }}-${{ github.event_name == 'workflow_dispatch' && inputs.runner || 'github-hosted' }}
   cancel-in-progress: true
 jobs:
   debug:
-    runs-on: ubuntu-latest
+    # Only manually dispatched main-branch runs can target the laptop.
+    if: github.event_name != 'workflow_dispatch' || inputs.runner != 'cachyos' || github.ref == 'refs/heads/main'
+    runs-on: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.runner == 'cachyos' && '["self-hosted","linux","x64","lyd-cachyos"]' || '["ubuntu-latest"]') }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -21,6 +34,14 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
+      - name: Prepare user-writable Android SDK (self-hosted)
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk="$HOME/.android/lyd-cam-sdk"
+          mkdir -p "$sdk"
+          printf 'ANDROID_HOME=%s\nANDROID_SDK_ROOT=%s\n' "$sdk" "$sdk" >> "$GITHUB_ENV"
       - uses: android-actions/setup-android@v3
         with:
           packages: 'platform-tools platforms;android-35 build-tools;35.0.0'

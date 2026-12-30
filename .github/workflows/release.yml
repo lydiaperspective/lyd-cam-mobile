@@ -11,12 +11,20 @@ on:
         required: true
         default: 'v0.1.2'
         type: string
+      runner:
+        description: Build runner
+        required: true
+        type: choice
+        default: github-hosted
+        options:
+          - github-hosted
+          - cachyos
 permissions:
   contents: read
 jobs:
   build:
     if: github.event_name == 'push' || github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.runner == 'cachyos' && '["self-hosted","linux","x64","lyd-cachyos"]' || '["ubuntu-latest"]') }}
     outputs:
       tag: ${{ steps.version.outputs.tag }}
     steps:
@@ -30,6 +38,14 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
+      - name: Prepare user-writable Android SDK (self-hosted)
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk="$HOME/.android/lyd-cam-sdk"
+          mkdir -p "$sdk"
+          printf 'ANDROID_HOME=%s\nANDROID_SDK_ROOT=%s\n' "$sdk" "$sdk" >> "$GITHUB_ENV"
       - uses: android-actions/setup-android@v3
         with:
           packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
@@ -83,34 +99,61 @@ jobs:
           if-no-files-found: error
   publish:
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.runner == 'cachyos' && '["self-hosted","linux","x64","lyd-cachyos"]' || '["ubuntu-latest"]') }}
     concurrency:
       group: lyd-cam-publish-${{ needs.build.outputs.tag }}
       cancel-in-progress: false
     permissions:
       contents: write
     steps:
+      - name: Check publishing tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          for tool in gh jq sha256sum; do
+            command -v "$tool" >/dev/null || { echo "::error::Missing $tool on runner"; exit 1; }
+          done
+      - name: Create fresh publishing directory
+        id: publish-dir
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="$(mktemp -d "$RUNNER_TEMP/lyd-cam-publish.XXXXXXXX")"
+          printf 'directory=%s\n' "$dir" >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@v4
         with:
           name: lyd-cam-signed
-          path: release-out
+          path: ${{ steps.publish-dir.outputs.directory }}
       - name: Publish signed release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.build.outputs.tag }}
+          PUBLISH_DIR: ${{ steps.publish-dir.outputs.directory }}
         run: |
           set -euo pipefail
-          (cd release-out && sha256sum -c SHA256SUMS.txt)
+          cd "$PUBLISH_DIR"
+          sha256sum -c SHA256SUMS.txt
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "::error::Release already exists; increment the version."
             exit 1
           fi
           if [[ "$GITHUB_REF" == refs/tags/* ]]; then
-            gh release create "$TAG" release-out/*.apk release-out/SHA256SUMS.txt --verify-tag --title "LYD Cam $TAG" --generate-notes
+            gh release create "$TAG" ./*.apk SHA256SUMS.txt --verify-tag --title "LYD Cam $TAG" --generate-notes
           else
             refs="$(gh api "repos/$GH_REPO/git/matching-refs/tags/$TAG" --jq '.[].ref')"
             if grep -Fxq "refs/tags/$TAG" <<< "$refs"; then exit 1; fi
-            gh release create "$TAG" release-out/*.apk release-out/SHA256SUMS.txt --target "$GITHUB_SHA" --title "LYD Cam $TAG" --generate-notes
+            gh release create "$TAG" ./*.apk SHA256SUMS.txt --target "$GITHUB_SHA" --title "LYD Cam $TAG" --generate-notes
           fi
+      - name: Remove temporary publishing files
+        if: always() && steps.publish-dir.outputs.directory != ''
+        shell: bash
+        env:
+          PUBLISH_DIR: ${{ steps.publish-dir.outputs.directory }}
+        run: |
+          set -euo pipefail
+          case "$PUBLISH_DIR" in
+            "$RUNNER_TEMP"/lyd-cam-publish.*) rm -rf -- "$PUBLISH_DIR" ;;
+            *) echo "::error::Unexpected publishing directory"; exit 1 ;;
+          esac
