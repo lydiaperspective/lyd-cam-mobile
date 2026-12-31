@@ -29,3 +29,10 @@
   should not change original files. Check Night (native and fallback).
 - Connect a supported UVC camera and test different stream aspect ratios. Its
   feed should stay upright and keep its proportions as the phone rotates.
+
+### Pinch zoom (v0.1.5)
+- In Photo mode pinch out/in on every directly exposed camera, including AF, MF and fixed-focus cameras. Verify the multiplier badge and advertised minimum/maximum; supported logical cameras may use ultrawide/telephoto automatically. Tap the badge to reset to normal zoom.
+- Capture at multiple zoom settings and compare the saved JPEG field of view to the preview. Repeat in video including zoom changes while recording, then verify the MP4. Changing flash, focus, or recording state must not reset zoom.
+- Tap to focus after zooming and after rotating/mirroring. A two-finger gesture or drag must not trigger AF when the last finger is lifted. Confirm focus in the legacy cropped region.
+- Check Night mode: native extension zoom only when the extension advertises its request key, fallback Night uses Camera2 zoom. No changes while a still capture/stack is in progress.
+- For supported UVC hardware with absolute zoom, check the actual preview and original JPEG/MP4 change together and the badge reflects hardware steps. Unsupported webcams must not offer preview-only cropping.

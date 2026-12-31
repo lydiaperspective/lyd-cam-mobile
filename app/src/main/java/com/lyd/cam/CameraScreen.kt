@@ -11,6 +11,8 @@ import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.hardware.usb.UsbManager
 import android.view.MotionEvent
+import android.view.ScaleGestureDetector
+import android.view.ViewConfiguration
 import android.view.TextureView
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -37,6 +39,8 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -90,9 +94,18 @@ import kotlinx.coroutines.delay
     var flashChoice by remember(source?.id,mode){mutableStateOf(FlashMode.OFF)}
     var showFlash by remember{mutableStateOf(false)}
     var focusCapabilities by remember(source?.id,mode){mutableStateOf(FocusCapabilities())}
+    var zoomRange by remember(source?.id,mode){mutableStateOf(ZoomRange())}
+    var zoomRatio by remember(source?.id,mode){mutableFloatStateOf(1f)}
+    val receiveZoom:(ZoomRange,Float)->Unit={range,ratio->zoomRange=range;zoomRatio=range.clamp(ratio)}
     var autoFocus by remember(source?.id,mode){mutableStateOf(true)}
     var focusValue by remember(source?.id,mode){mutableFloatStateOf(0f)}
     var focusPoint by remember{mutableStateOf<Offset?>(null)}
+    fun changeZoom(value:Float){
+        if(ready&&!busy&&zoomRange.available){
+            val next=zoomRange.clamp(value)
+            if(engine?.setZoom(next)==true){zoomRatio=next;focusPoint=null}
+        }
+    }
     var previewGeometry by remember{mutableStateOf<ViewfinderGeometry?>(null)}
     var focusFeedback by remember{mutableStateOf(FocusFeedback.IDLE)}
     var tapSerial by remember{mutableIntStateOf(0)}
@@ -122,7 +135,7 @@ import kotlinx.coroutines.delay
             key(source.id,mode,phoneSelected,usbRequested,restart) {
                 var localEngine by remember {mutableStateOf<CaptureEngine?>(null)}
                 DisposableEffect(Unit) {
-                    ready=false;busy=false;recording=false;focusPoint=null;previewGeometry=null;flashChoice=FlashMode.OFF;status="Opening camera…"
+                    ready=false;busy=false;recording=false;focusPoint=null;previewGeometry=null;zoomRange=ZoomRange();zoomRatio=1f;flashChoice=FlashMode.OFF;status="Opening camera…"
                     onDispose {localEngine?.close(); if(engine===localEngine) engine=null}
                 }
                 AndroidView(factory={c ->
@@ -134,30 +147,52 @@ import kotlinx.coroutines.delay
                         source.usb!=null){g->previewGeometry=g;focusPoint=null}.apply {
                         fillFrame=fillPreview
                         contentDescription="Camera viewfinder"
+                        val touch=ViewfinderTouchState(ViewConfiguration.get(c).scaledTouchSlop.toFloat())
+                        var gestureZoom=1f
+                        val scaleDetector=ScaleGestureDetector(c,object:ScaleGestureDetector.SimpleOnScaleGestureListener(){
+                            override fun onScaleBegin(detector:ScaleGestureDetector):Boolean{
+                                touch.multitouch()
+                                gestureZoom=zoomRatio
+                                return ready&&!busy&&zoomRange.available
+                            }
+                            override fun onScale(detector:ScaleGestureDetector):Boolean{
+                                if(!ready||busy||!zoomRange.available)return false
+                                gestureZoom=zoomRange.scale(gestureZoom,detector.scaleFactor)
+                                changeZoom(gestureZoom)
+                                return true
+                            }
+                        }).apply{isQuickScaleEnabled=false;isStylusScaleEnabled=false}
                         setOnTouchListener { _,event ->
-                            val canTap=ready && !busy && autoFocus && focusCapabilities.tap
-                            if(!canTap) false
-                            else when(event.actionMasked) {
-                                MotionEvent.ACTION_DOWN -> true
-                                MotionEvent.ACTION_UP -> {
+                            val canTap=ready&&!busy&&autoFocus&&focusCapabilities.tap
+                            val canZoom=ready&&!busy&&zoomRange.available
+                            if(event.actionMasked==MotionEvent.ACTION_DOWN){
+                                if(!canTap&&!canZoom)return@setOnTouchListener false
+                                touch.down(event.x,event.y)
+                            }
+                            if(event.pointerCount>1)touch.multitouch()
+                            scaleDetector.onTouchEvent(event)
+                            when(event.actionMasked){
+                                MotionEvent.ACTION_MOVE->touch.move(event.x,event.y)
+                                MotionEvent.ACTION_CANCEL->touch.cancel()
+                                MotionEvent.ACTION_UP->if(touch.up(event.x,event.y)&&canTap){
                                     sensorPointAt(event.x,event.y)?.let{(nx,ny)->
                                         if(localEngine?.tapFocus(nx,ny)==true){
                                             focusPoint=Offset(event.x,event.y);focusFeedback=FocusFeedback.SEARCHING;tapSerial++
                                         }
                                     }
-                                    performClick();true
+                                    performClick()
                                 }
-                                else -> true
                             }
+                            true
                         }
                         surfaceTextureListener=object:TextureView.SurfaceTextureListener {
                             override fun onSurfaceTextureAvailable(t:SurfaceTexture,w:Int,h:Int) {
                                 runCatching {
                                     val next=if(source.usb!=null) UvcEngine(c,store,source.usb,t,mode,usbRequested,
                                         { list,chosen ->usbOptions=list;usbActual=chosen;setStreamSize(chosen.size) },
-                                        {status=it},{ready=it},{busy=it},{recording=it},receiveFocus)
+                                        {status=it},{ready=it},{busy=it},{recording=it},receiveFocus,receiveZoom)
                                     else CameraEngine(c,store,catalog,source,mode,requireNotNull(phoneSelected),t,
-                                        {displayRotation},{status=it},{ready=it},{busy=it},{recording=it},receiveFocus,{focusFeedback=it}).also {setStreamSize(it.previewSize)}
+                                        {displayRotation},{status=it},{ready=it},{busy=it},{recording=it},receiveFocus,{focusFeedback=it},receiveZoom).also {setStreamSize(it.previewSize)}
                                     localEngine=next;engine=next
                                 }.onFailure {status=it.message ?: "Unable to open camera"}
                             }
@@ -227,6 +262,16 @@ import kotlinx.coroutines.delay
         }
         Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth().safeDrawingPadding().padding(horizontal=14.dp,vertical=12.dp),
             horizontalAlignment=Alignment.CenterHorizontally) {
+            if(ready&&zoomRange.available){
+                val zoomLabel="${"%.1f".format(zoomRatio)}×"
+                Surface(color=Color.Black.copy(.58f),shape=RoundedCornerShape(20.dp),
+                    modifier=Modifier.minimumInteractiveComponentSize()
+                        .clickable(enabled=!busy){changeZoom(zoomRange.normal)}
+                        .semantics{contentDescription="Zoom $zoomLabel, tap to reset"}){
+                    Text(zoomLabel,modifier=Modifier.padding(horizontal=16.dp,vertical=8.dp),color=Color.White)
+                }
+                Spacer(Modifier.height(4.dp))
+            }
             if(ready && (focusCapabilities.auto||focusCapabilities.manual)) {
                 Surface(color=Color.Black.copy(.58f),shape=RoundedCornerShape(22.dp)) {
                     Column(Modifier.padding(horizontal=12.dp,vertical=3.dp),horizontalAlignment=Alignment.CenterHorizontally){

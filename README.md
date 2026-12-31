@@ -9,6 +9,7 @@ A simple full-screen Android camera and RAW-oriented photo library, built with K
 - Video: H.264/MP4 with supported MediaRecorder output sizes, sensor stream-rate limits, AE FPS ranges and AVC encoder capabilities; optionally records mic audio. Regular sessions only; dedicated constrained high-speed recording is not yet supported. A device may reject a particular advertised stream combination.
 - UVC via [UVCAndroid](https://github.com/shiyinghan/UVCAndroid): source-format, width, height and frame-rate choices from the webcam's supported stream list, including MJPEG and uncompressed YUYV. UVC input codec is separate from the H.264 recording format. The selected device must be UVC-compatible; other USB protocols and proprietary DSLR live-view protocols are not implemented.
 - Fullscreen live viewfinder, transparent source/options/settings/gallery/SD buttons, three modes and optional composition grid. The full stream fits the screen without stretching or center-cropping by default; enable Fill viewfinder in capture options to fill the display with an aspect-preserving crop. Camera2 supplies native sensor rotation/front mirroring; the viewfinder corrects only display rotation, and maps tap-to-focus through the native and view transforms. UVC preserves the webcam’s aspect ratio.
+- Pinch the viewfinder to zoom within the selected camera's advertised range. The zoom badge resets to normal (1× where available). Camera2 uses the actual capture zoom ratio, including zoom-out/lens switching on supported logical cameras, or centered sensor cropping on devices with only digital crop control. Zoom applies to photos and videos, including active recording, and Night mode when supported by its extension (or the four-frame fallback). UVC zoom uses advertised absolute focal-length controls with a valid positive range; unsupported webcams and modes do not show a misleading preview-only zoom. Pinch and drag never trigger tap-to-focus. Switching cameras or reopening a session restores its initial zoom.
 - Flash selector (supported Camera2 hardware): Off by default; Automatic photo uses the camera's auto-flash AE mode and precapture metering; Automatic video estimates low light using AE exposure time / ISO at recording start and holds the torch state for that clip; Always on uses continuous torch in preview and captures/recording. Flash is disabled in Night mode and not offered for unsupported devices/UVC.
 - Photo/video focus: transparent AF/MF controls for adjustable lenses. Manual focus applies Camera2 lens focus distance (diopters) to preview and capture/recording requests; USB absolute focus is shown as the hardware range percentage. In AF mode, tap the subject to set the camera's supported focus region (with rotation, crop and front-camera mirroring accounted for); tap again to refocus or press AF to return to continuous focus. Focus remains adjustable during regular video recording. Fixed-focus sources, cameras without exposed request keys, and the vendor night extension may not expose focus controls. UVC supports global autofocus and absolute manual focus where advertised, but the current library does not provide arbitrary USB spatial AF regions.
 
@@ -158,7 +159,7 @@ runner when not needed. Do not run the runner as root.
 
 Once it is online, go to **Actions → Android CI** or **Signed Android release
 (Obtainium) → Run workflow**, select `main` and `cachyos`. For releases,
-enter the desired version, e.g. `v0.1.4` if it has not been published.
+enter the desired version, e.g. `v0.1.5` if it has not been published.
 Existing queued runs retain their original runner; cancel obsolete queued
 releases before starting the same tag manually. The existing signing secrets
 and Obtainium release format are unchanged.
@@ -177,7 +178,7 @@ In **Settings → Secrets and variables → Actions → New repository secret**,
 
 The alternate `ANDROID_SIGNING_KEYSTORE_BASE64`, `ANDROID_SIGNING_STORE_PASSWORD`, `ANDROID_SIGNING_KEY_ALIAS` and `ANDROID_SIGNING_KEY_PASSWORD` conventions are also accepted. Never commit secrets or keystores.
 
-Run **Actions → Signed Android release (Obtainium) → Run workflow** on main with tag `v0.1.4`, push a new semver tag, or bump `release-version.txt` on main for an automatic signed release. The workflow tests/lints, signs, verifies the APK, publishes a universal APK and SHA256SUMS.txt to GitHub Releases. Semantic versions map to monotonic Android version codes. Increment versions for subsequent releases. Add this URL to Obtainium:
+Run **Actions → Signed Android release (Obtainium) → Run workflow** on main with tag `v0.1.5`, push a new semver tag, or bump `release-version.txt` on main for an automatic signed release. The workflow tests/lints, signs, verifies the APK, publishes a universal APK and SHA256SUMS.txt to GitHub Releases. Semantic versions map to monotonic Android version codes. Increment versions for subsequent releases. Add this URL to Obtainium:
 
 https://github.com/lydiaperspective/lyd-cam-mobile
 
@@ -193,7 +194,7 @@ your own runner and publish a signed release to a writable Forgejo repository.
    Add the original Android signing secrets listed above under **Settings →
    Actions → Secrets** (not Variables).
 2. Run **Actions → Signed Android release (Forgejo) → Run workflow** on
-   `main`. Choose a new semantic version (e.g. `v0.1.4` if it has not already
+   `main`. Choose a new semantic version (e.g. `v0.1.5` if it has not already
    been used) or leave the tag blank to use `release-version.txt`. Set
    `publish=yes` to publish a release to Forgejo. Publishing requires a
    writable Forgejo repository, Releases enabled and a job token allowed to

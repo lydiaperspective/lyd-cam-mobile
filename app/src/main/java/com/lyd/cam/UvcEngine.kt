@@ -24,7 +24,8 @@ class UvcEngine(
     private val options: (List<StreamOption>,StreamOption)->Unit,
     private val status: (String)->Unit, private val ready: (Boolean)->Unit,
     private val busy: (Boolean)->Unit, private val recording: (Boolean)->Unit,
-    private val focusInfo:(FocusCapabilities)->Unit
+    private val focusInfo:(FocusCapabilities)->Unit,
+    private val zoomInfo:(ZoomRange,Float)->Unit
 ) : CaptureEngine {
     private val main=Handler(Looper.getMainLooper())
     private val worker=Executors.newSingleThreadExecutor()
@@ -40,6 +41,12 @@ class UvcEngine(
     private var focusCaps=FocusCapabilities()
     private var focusMinimum=0
     private var focusMaximum=0
+    private var zoomLimits:UsbZoomLimits?=null
+    private var pendingZoom:Int?=null
+    private var appliedZoom:Int?=null
+    private var zoomScheduled=false
+    private val zoomUpdate=Runnable{zoomScheduled=false;flushZoom()}
+
     init {
         UVCUtils.init(context.applicationContext)
         helper=CameraHelper()
@@ -72,7 +79,7 @@ class UvcEngine(
                     if(!closed) {
                         val negotiated=helper.previewSize
                         if(negotiated!=null && negotiated.width==chosen.width && negotiated.height==chosen.height && negotiated.fps==chosen.fps && negotiated.type==chosen.format) {
-                            readFocusControls()
+                            readFocusControls();readZoomControls()
                             ready(true);status("USB · ${chosen.label}")
                         } else { ready(false);status("USB stream negotiation failed. Select a different format or resolution.") }
                     }
@@ -99,6 +106,47 @@ class UvcEngine(
         }.getOrDefault(FocusCapabilities())
         focusInfo(focusCaps)
     }
+    private fun readZoomControls(){
+        val measured=runCatching{
+            val control=requireNotNull(helper.uvcControl)
+            val bounds=if(control.isZoomAbsoluteEnable)control.updateZoomAbsoluteLimit()else null
+            val limits=UsbZoomLimits.from(bounds?.getOrNull(0),bounds?.getOrNull(1))?:return@runCatching null
+            val current=control.zoomAbsolute
+            // Some webcams advertise a control but fail to return a usable value.
+            if(current in limits.minimum..limits.maximum)limits to current else null
+        }.getOrNull()
+        zoomLimits=measured?.first
+        appliedZoom=measured?.second
+        if(measured!=null)zoomInfo(measured.first.range,measured.first.ratio(measured.second))
+        else zoomInfo(ZoomRange(),1f)
+    }
+    private fun flushZoom(){
+        main.removeCallbacks(zoomUpdate);zoomScheduled=false
+        val target=pendingZoom?:return
+        pendingZoom=null
+        val limits=zoomLimits?:return
+        if(closed||!opened||capturing)return
+        try{
+            val control=requireNotNull(helper.uvcControl)
+            if(target!=appliedZoom){
+                control.zoomAbsolute=target
+                val actual=control.zoomAbsolute
+                check(actual in limits.minimum..limits.maximum){"USB zoom control returned an invalid value"}
+                appliedZoom=actual
+            }
+            zoomInfo(limits.range,limits.ratio(appliedZoom?:target))
+        }catch(e:Exception){
+            zoomInfo(limits.range,limits.ratio(appliedZoom?:limits.minimum))
+            status(e.message?:"USB zoom adjustment unavailable")
+        }
+    }
+    override fun setZoom(ratio:Float):Boolean{
+        val limits=zoomLimits?:return false
+        if(closed||!opened||capturing||!ratio.isFinite())return false
+        pendingZoom=limits.raw(ratio)
+        if(!zoomScheduled){zoomScheduled=true;main.postDelayed(zoomUpdate,40)}
+        return true
+    }
     override fun setFocus(auto:Boolean,fraction:Float) {
         if(closed||!opened || (auto&&!focusCaps.auto) || (!auto&&!focusCaps.manual))return
         runCatching{
@@ -110,6 +158,7 @@ class UvcEngine(
     private fun fail(text:String) { capturing=false;busy(false);status(text) }
     override fun shutter(audio: Boolean) {
         if(closed || !opened || capturing) return
+        flushZoom()
         if(mode==CaptureMode.VIDEO) {
             if(record) { helper.stopRecording();busy(true);return }
             val option=selected ?: return
@@ -172,6 +221,7 @@ class UvcEngine(
     override fun close() {
         if(closed) return
         closed=true
+        main.removeCallbacks(zoomUpdate);pendingZoom=null
         if(record) helper.stopRecording()
         helper.removeSurface(surface);helper.stopPreview();helper.setStateCallback(null);helper.release()
         main.postDelayed({surface.release()},500)
