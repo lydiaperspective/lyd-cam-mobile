@@ -14,7 +14,7 @@ A simple full-screen Android camera and RAW-oriented photo library, built with K
 - Photo/video focus: transparent AF/MF controls for adjustable lenses. Manual focus applies Camera2 lens focus distance (diopters) to preview and capture/recording requests; USB absolute focus is shown as the hardware range percentage. In AF mode, tap the subject to set the camera's supported focus region (with rotation, crop and front-camera mirroring accounted for); tap again to refocus or press AF to return to continuous focus. Focus remains adjustable during regular video recording. Fixed-focus sources, cameras without exposed request keys, and the vendor night extension may not expose focus controls. UVC supports global autofocus and absolute manual focus where advertised, but the current library does not provide arbitrary USB spatial AF regions.
 
 ## Gallery and SD card import
-Gallery cards show three recent thumbnails and the file count. Create standard or RAW galleries, rename them, open individual originals, select files by long press, move or delete selected files, filter photos/RAW/video and filter gallery type. Protected galleries hide previews and restrict entry and management. The built-in Camera gallery is the capture destination.
+Gallery cards show three recent thumbnails and the file count. Open a photo or RAW preview to pinch up to 8× and drag to pan; at fit scale swipe left/right through the current gallery in grid order, respecting the file-type filter and skipping videos. Use Fit to reset zoom, or the previous/next arrows and photo counter to browse while zoomed. Move/Delete always act on the current page. Local viewer previews are decoded up to 4096 pixels on the longest edge and 12 megapixels to bound memory; RAW and Immich-only preview quality remains dependent on the available preview. Zoom never changes the original file. Create standard or RAW galleries, rename them, open individual originals, select files by long press, move or delete selected files, filter photos/RAW/video and filter gallery type. Protected galleries hide previews and restrict entry and management. The built-in Camera gallery is the capture destination.
 
 Use the SD-card button, pick the card or DCIM folder with the Android storage picker, then preview the files in a thumbnail grid, select all/none, toggle file types, toggle individual files, or long-press for a larger preview. All recognized files are selected by default. Canon Rebel T5i CR2, common RAW formats, images and videos are recognized. Files are copied without modification, preserving original bytes. Each date has one logical RAW import gallery, containing files in nested folders:
 ```
@@ -159,7 +159,7 @@ runner when not needed. Do not run the runner as root.
 
 Once it is online, go to **Actions → Android CI** or **Signed Android release
 (Obtainium) → Run workflow**, select `main` and `cachyos`. For releases,
-enter the desired version, e.g. `v0.1.5` if it has not been published.
+enter the desired version, e.g. `v0.1.6` if it has not been published.
 Existing queued runs retain their original runner; cancel obsolete queued
 releases before starting the same tag manually. The existing signing secrets
 and Obtainium release format are unchanged.
@@ -178,7 +178,7 @@ In **Settings → Secrets and variables → Actions → New repository secret**,
 
 The alternate `ANDROID_SIGNING_KEYSTORE_BASE64`, `ANDROID_SIGNING_STORE_PASSWORD`, `ANDROID_SIGNING_KEY_ALIAS` and `ANDROID_SIGNING_KEY_PASSWORD` conventions are also accepted. Never commit secrets or keystores.
 
-Run **Actions → Signed Android release (Obtainium) → Run workflow** on main with tag `v0.1.5`, push a new semver tag, or bump `release-version.txt` on main for an automatic signed release. The workflow tests/lints, signs, verifies the APK, publishes a universal APK and SHA256SUMS.txt to GitHub Releases. Semantic versions map to monotonic Android version codes. Increment versions for subsequent releases. Add this URL to Obtainium:
+Run **Actions → Signed Android release (Obtainium) → Run workflow** on main with tag `v0.1.6`, push a new semver tag, or bump `release-version.txt` on main for an automatic signed release. The workflow tests/lints, signs, verifies the APK, publishes a universal APK and SHA256SUMS.txt to GitHub Releases. Semantic versions map to monotonic Android version codes. Increment versions for subsequent releases. Add this URL to Obtainium:
 
 https://github.com/lydiaperspective/lyd-cam-mobile
 
@@ -194,7 +194,7 @@ your own runner and publish a signed release to a writable Forgejo repository.
    Add the original Android signing secrets listed above under **Settings →
    Actions → Secrets** (not Variables).
 2. Run **Actions → Signed Android release (Forgejo) → Run workflow** on
-   `main`. Choose a new semantic version (e.g. `v0.1.5` if it has not already
+   `main`. Choose a new semantic version (e.g. `v0.1.6` if it has not already
    been used) or leave the tag blank to use `release-version.txt`. Set
    `publish=yes` to publish a release to Forgejo. Publishing requires a
    writable Forgejo repository, Releases enabled and a job token allowed to

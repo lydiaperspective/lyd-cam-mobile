@@ -27,6 +27,9 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.PagerState
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
@@ -53,6 +56,7 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.time.LocalDate
 
+private data class GalleryViewerSelection(val id:String,val video:Boolean)
 private data class AlbumSummary(val album:Album,val count:Int,val recent:List<Asset>,val storage:StorageSummary?)
 private fun thumb(file:File,kind:FileKind,limit:Int):Bitmap? = runCatching {
     if(kind==FileKind.VIDEO) {
@@ -64,8 +68,7 @@ private fun thumb(file:File,kind:FileKind,limit:Int):Bitmap? = runCatching {
         val embedded=if(kind==FileKind.RAW) exif?.thumbnail else null
         val bounds=BitmapFactory.Options().apply {inJustDecodeBounds=true}
         if(embedded!=null) BitmapFactory.decodeByteArray(embedded,0,embedded.size,bounds) else BitmapFactory.decodeFile(file.path,bounds)
-        var sample=1
-        while(maxOf(bounds.outWidth,bounds.outHeight)/sample>limit*2) sample*=2
+        val sample=PhotoViewerMath.sampleSize(bounds.outWidth,bounds.outHeight,limit*2)
         val opts=BitmapFactory.Options().apply{inSampleSize=sample}
         val b=if(embedded!=null) BitmapFactory.decodeByteArray(embedded,0,embedded.size,opts) else BitmapFactory.decodeFile(file.path,opts)
         if(b==null) null else {
@@ -82,26 +85,46 @@ private fun thumb(file:File,kind:FileKind,limit:Int):Bitmap? = runCatching {
     }
 }.getOrNull()
 
-@Composable private fun AssetImage(store:GalleryStore,asset:Asset,modifier:Modifier,large:Boolean=false) {
+@Composable private fun AssetImage(
+    store:GalleryStore,asset:Asset,modifier:Modifier,large:Boolean=false,
+    zoomActive:Boolean=false,onPagerLock:(Boolean)->Unit={}
+) {
     val context=LocalContext.current.applicationContext
     val local=store.file(asset).isFile
     val link=if(local)null else store.remoteAsset(asset.id)
     var retry by remember(asset.id){mutableIntStateOf(0)}
-    val bitmap by produceState<Bitmap?>(null,asset.id,asset.path,large,local,link?.remoteId,retry) {
-        value=withContext(Dispatchers.IO){runCatching{
-            if(local)thumb(store.file(asset),asset.kind,if(large)1800 else 320)
+    var bitmap by remember(asset.id,asset.path,large,local,link?.remoteId,retry){mutableStateOf<Bitmap?>(null)}
+    LaunchedEffect(asset.id,asset.path,large,local,link?.remoteId,retry){
+        bitmap=withContext(Dispatchers.IO){runCatching{
+            if(local)thumb(store.file(asset),asset.kind,if(large)2048 else 320)
             else link?.let{RemoteMediaCache.bitmap(context,it,large)}
         }.getOrNull()}
     }
     Box(modifier.background(MaterialTheme.colorScheme.surfaceVariant),contentAlignment=Alignment.Center) {
         val b=bitmap
-        if(b!=null) Image(b.asImageBitmap(),asset.name,Modifier.fillMaxSize(),contentScale=if(large)ContentScale.Fit else ContentScale.Crop)
+        if(b!=null){
+            if(large&&asset.kind!=FileKind.VIDEO)ZoomableGalleryImage(b,asset.name,zoomActive,onPagerLock)
+            else Image(b.asImageBitmap(),asset.name,Modifier.fillMaxSize(),contentScale=ContentScale.Crop)
+        }
         else Column(horizontalAlignment=Alignment.CenterHorizontally) {
             Icon(if(!local)Icons.Default.CloudOff else if(asset.kind==FileKind.VIDEO)Icons.Default.Videocam else Icons.Default.Image,null)
             Text(asset.name.substringAfterLast('.').uppercase(),style=MaterialTheme.typography.labelSmall)
             if(large&&!local&&link!=null)TextButton({retry++}){Text("Retry preview")}
         }
         if(!local&&link!=null)Icon(Icons.Default.Cloud,"Remote original",Modifier.align(Alignment.BottomEnd).padding(6.dp),tint=MaterialTheme.colorScheme.primary)
+    }
+}
+@Composable private fun GalleryPhotoPager(store:GalleryStore,photos:List<Asset>,pager:PagerState,modifier:Modifier){
+    var lockedPageId by remember{mutableStateOf<String?>(null)}
+    val activeId=photos.getOrNull(pager.currentPage)?.id
+    HorizontalPager(state=pager,modifier=modifier,key={photos[it].id},beyondViewportPageCount=0,
+        userScrollEnabled=lockedPageId==null||lockedPageId!=activeId){page->
+        val asset=photos[page]
+        AssetImage(store,asset,Modifier.fillMaxSize(),large=true,zoomActive=page==pager.currentPage,
+            onPagerLock={locked->
+                if(locked)lockedPageId=asset.id
+                else if(lockedPageId==asset.id)lockedPageId=null
+            })
     }
 }
 @Composable private fun GalleryVideo(store:GalleryStore,asset:Asset,modifier:Modifier){
@@ -144,7 +167,7 @@ private fun thumb(file:File,kind:FileKind,limit:Int):Bitmap? = runCatching {
     val albums=remember(version){store.albums()}
     var currentId by remember{mutableStateOf<String?>(null)}
     val current=albums.firstOrNull{it.id==currentId}
-    var viewer by remember{mutableStateOf<Asset?>(null)}
+    var viewing by remember{mutableStateOf<GalleryViewerSelection?>(null)}
     var importView by remember{mutableStateOf(startImport)}
     var galleryFilter by remember{mutableStateOf<AlbumKind?>(null)}
     var fileFilter by remember{mutableStateOf<FileKind?>(null)}
@@ -182,7 +205,7 @@ private fun thumb(file:File,kind:FileKind,limit:Int):Bitmap? = runCatching {
     }
     fun closeAlbum() {
         current?.let{if(it.minutes==0) unlocked.remove(it.id)}
-        viewer=null;currentId=null;selected=emptySet();dialog=null;remoteResult=null
+        viewing=null;currentId=null;selected=emptySet();dialog=null;remoteResult=null
     }
     val started=Started()
     LaunchedEffect(started){if(!started && current?.lock!=LockKind.NONE && current?.minutes==0)closeAlbum()}
@@ -198,6 +221,19 @@ private fun thumb(file:File,kind:FileKind,limit:Int):Bitmap? = runCatching {
         onDispose { activity.window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE) }
     }
     val allAssets=remember(version,currentId){currentId?.let(store::assets).orEmpty()}
+    val visibleAssets=remember(allAssets,fileFilter){allAssets.filter{fileFilter==null||it.kind==fileFilter}}
+    val photos=remember(allAssets,fileFilter){PhotoViewerMath.photos(allAssets,fileFilter)}
+    val photoSelection=viewing?.takeIf{!it.video&&current!=null&&allowed(current)&&photos.isNotEmpty()}
+    val photoPager=if(photoSelection!=null)key(currentId){
+        rememberPagerState(initialPage=PhotoViewerMath.initialPage(photos,photoSelection.id)){photos.size}
+    }else null
+    // A stable asset ID keys each page; use the current pager page for the
+    // title, details and management actions instead of the initially tapped file.
+    val viewer=if(current!=null&&allowed(current)){
+        if(photoPager!=null)photos.getOrNull(photoPager.currentPage.coerceIn(0,photos.lastIndex))
+        else viewing?.takeIf{it.video}?.let{v->visibleAssets.firstOrNull{it.id==v.id}}
+    }else null
+    LaunchedEffect(viewing,viewer==null){if(viewing!=null&&viewer==null)viewing=null}
     LaunchedEffect(importView) {
         if(!importView) albums.filter{it.minutes==0&&it.id!=currentId}.forEach{unlocked.remove(it.id)}
     }
@@ -226,7 +262,7 @@ private fun thumb(file:File,kind:FileKind,limit:Int):Bitmap? = runCatching {
     fun navigateBack(){
         if(working)return
         when {
-            viewer!=null->viewer=null
+            viewing!=null->viewing=null
             selected.isNotEmpty()->selected=emptySet()
             importView->importView=false
             currentId!=null->closeAlbum()
@@ -238,7 +274,7 @@ private fun thumb(file:File,kind:FileKind,limit:Int):Bitmap? = runCatching {
         ImportScreen(activity,store,albums,allowedAlbums=albums.filter(::allowed).map{it.id}.toSet(),onUnlock={a->requireAccess(a){version++}},
             onBusy={working=it},onDone={version++;importView=false},back={if(!working)importView=false})
     } else Scaffold(snackbarHost={SnackbarHost(snack)},topBar={
-        TopAppBar(title={Text(if(viewer!=null)viewer!!.name else if(selected.isNotEmpty())"${selected.size} selected" else current?.title ?: "Galleries",maxLines=1,overflow=TextOverflow.Ellipsis)},
+        TopAppBar(title={Text(if(viewer!=null)viewer.name else if(selected.isNotEmpty())"${selected.size} selected" else current?.title ?: "Galleries",maxLines=1,overflow=TextOverflow.Ellipsis)},
             navigationIcon={IconButton(::navigateBack){Icon(Icons.Default.ArrowBack,"Back")}},
             actions={
                 if(viewer==null && currentId==null) {
@@ -257,18 +293,28 @@ private fun thumb(file:File,kind:FileKind,limit:Int):Bitmap? = runCatching {
     }) { padding ->
         Column(Modifier.fillMaxSize().padding(padding).padding(horizontal=14.dp)) {
             if(viewer!=null && current!=null && allowed(current)) {
-                val asset=viewer!!
-                if(asset.kind==FileKind.VIDEO) GalleryVideo(store,asset,Modifier.fillMaxWidth().weight(1f))
-                else AssetImage(store,asset,Modifier.fillMaxWidth().weight(1f),true)
-                Text(asset.name,style=MaterialTheme.typography.titleMedium)
+                val asset=viewer
+                val navigating=photoPager?.isScrollInProgress==true
+                if(photoPager!=null){
+                    GalleryPhotoPager(store,photos,photoPager,Modifier.fillMaxWidth().weight(1f))
+                    Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.SpaceBetween){
+                        IconButton(enabled=!navigating&&photoPager.currentPage>0,onClick={
+                            scope.launch{photoPager.animateScrollToPage((photoPager.currentPage-1).coerceAtLeast(0))}
+                        }){Icon(Icons.Default.ChevronLeft,"Previous photo")}
+                        Text("${photoPager.currentPage+1} / ${photos.size}",style=MaterialTheme.typography.labelMedium)
+                        IconButton(enabled=!navigating&&photoPager.currentPage<photos.lastIndex,onClick={
+                            scope.launch{photoPager.animateScrollToPage((photoPager.currentPage+1).coerceAtMost(photos.lastIndex))}
+                        }){Icon(Icons.Default.ChevronRight,"Next photo")}
+                    }
+                }else GalleryVideo(store,asset,Modifier.fillMaxWidth().weight(1f))
                 val original=store.file(asset)
                 val link=store.remoteAsset(asset.id)
                 Text("${asset.kind} · ${GalleryRules.dateOf(asset.date)} · ${formatBytes(if(original.isFile)original.length() else link?.bytes?:0)}")
                 if(!original.isFile&&link!=null)Text("Immich original · use gallery storage to restore offline access",style=MaterialTheme.typography.bodySmall)
                 if(asset.kind==FileKind.RAW) Text("Embedded preview, when available. The original RAW file is retained unchanged.",style=MaterialTheme.typography.bodySmall)
                 Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(8.dp)) {
-                    TextButton(onClick={selected=setOf(asset.id);viewer=null;dialog="move"}){Text("Move")}
-                    TextButton(onClick={selected=setOf(asset.id);viewer=null;dialog="deleteAssets"}){Text("Delete")}
+                    TextButton(enabled=!navigating,onClick={selected=setOf(asset.id);viewing=null;dialog="move"}){Text("Move")}
+                    TextButton(enabled=!navigating,onClick={selected=setOf(asset.id);viewing=null;dialog="deleteAssets"}){Text("Delete")}
                 }
             } else if(current==null) {
                 Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
@@ -313,13 +359,13 @@ private fun thumb(file:File,kind:FileKind,limit:Int):Bitmap? = runCatching {
                         leadingContent={Icon(Icons.Default.Cloud,null)},modifier=Modifier.clickable{dialog="storage"})
                 }
                 FileFilters(fileFilter){fileFilter=it}
-                val list=allAssets.filter{fileFilter==null||it.kind==fileFilter}
+                val list=visibleAssets
                 if(list.isEmpty()) Text("No files in this gallery",Modifier.padding(24.dp))
                 LazyVerticalGrid(GridCells.Adaptive(112.dp),verticalArrangement=Arrangement.spacedBy(8.dp),horizontalArrangement=Arrangement.spacedBy(8.dp),contentPadding=PaddingValues(vertical=12.dp)) {
                     items(list,key={it.id}) { asset ->
                         val checked=asset.id in selected
                         Column(Modifier.clip(RoundedCornerShape(10.dp)).background(if(checked)MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surface)
-                            .combinedClickable(onClick={if(selected.isEmpty()) viewer=asset else selected=if(checked)selected-asset.id else selected+asset.id},
+                            .combinedClickable(onClick={if(selected.isEmpty()) viewing=GalleryViewerSelection(asset.id,asset.kind==FileKind.VIDEO) else selected=if(checked)selected-asset.id else selected+asset.id},
                                 onLongClick={selected=if(checked)selected-asset.id else selected+asset.id})) {
                             Box {
                                 AssetImage(store,asset,Modifier.fillMaxWidth().aspectRatio(1f))

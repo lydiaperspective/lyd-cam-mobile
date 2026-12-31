@@ -36,3 +36,9 @@
 - Tap to focus after zooming and after rotating/mirroring. A two-finger gesture or drag must not trigger AF when the last finger is lifted. Confirm focus in the legacy cropped region.
 - Check Night mode: native extension zoom only when the extension advertises its request key, fallback Night uses Camera2 zoom. No changes while a still capture/stack is in progress.
 - For supported UVC hardware with absolute zoom, check the actual preview and original JPEG/MP4 change together and the badge reflects hardware steps. Unsupported webcams must not offer preview-only cropping.
+
+### Gallery photo viewer (v0.1.6)
+- Open a middle photo from a gallery with mixed JPEG, RAW and video items. Swipe in both directions; the image, title, counter and file metadata must agree and preserve grid order, skipping videos. The first/last page cannot go beyond the gallery. Repeat with Images and RAW filters.
+- Pinch around an off-center subject, pan while zoomed, and verify the image cannot be dragged past its actual edges. An image smaller than the viewport on one axis remains centered on that axis. Pinch back to fit or tap Fit; releasing the remaining finger after pinching must not swipe.
+- Rotate while zoomed and confirm the image remains bounded. Previous/next arrows must work while zoomed, resetting each new page to fit. Move/Delete must refer to the current photo, not the initially opened one, and remain disabled during a page transition.
+- Browse large images and remote-only Immich previews repeatedly; no stale image should appear on a new page. RAW preview unavailable placeholders and retry should continue to work. Confirm a video still opens in its separate player. Timed gallery locks must close the viewer and stop displaying any pages when authorization expires.
