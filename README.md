@@ -3,14 +3,14 @@
 A simple full-screen Android camera and RAW-oriented photo library, built with Kotlin and Jetpack Compose. Minimum Android 11 (API 30); target Android 15 (API 35).
 
 ## Camera
-- Source selector enumerates Android Camera2 IDs, their exposed physical lens IDs, and connected USB Video Class devices. Physical streams are routed using each physical ID rather than choosing a zoom factor. A manufacturer may hide a sensor or reject a physical stream combination.
+- Source selector lists the exact camera IDs published by Android Camera2's CameraManager.cameraIdList, plus connected USB Video Class devices. Internal physical sensors behind a logical camera are no longer listed separately; lens selection within that camera is handled by Android and the manufacturer. A saved physical-lens selection from an older version falls back to its parent camera when available.
 - Photo: full supported JPEG sizes, processed by the device camera pipeline.
 - Night: uses the device's Camera2 Night extension when it exposes compatible JPEG outputs. Otherwise captures four frames and averages them to reduce noise (keep the camera still). USB Night uses the same basic approach. Fallback sizes are capped at about 12 MP to bound memory. This is not Google's proprietary Night Sight and does not perform motion alignment or AI fusion.
 - Video: H.264/MP4 with supported MediaRecorder output sizes, sensor stream-rate limits, AE FPS ranges and AVC encoder capabilities; optionally records mic audio. Regular sessions only; dedicated constrained high-speed recording is not yet supported. A device may reject a particular advertised stream combination.
 - UVC via [UVCAndroid](https://github.com/shiyinghan/UVCAndroid): source-format, width, height and frame-rate choices from the webcam's supported stream list, including MJPEG and uncompressed YUYV. UVC input codec is separate from the H.264 recording format. The selected device must be UVC-compatible; other USB protocols and proprietary DSLR live-view protocols are not implemented.
 - Fullscreen live viewfinder, transparent source/options/settings/gallery/SD buttons, three modes and optional composition grid. The full stream fits the screen without stretching or center-cropping by default; enable Fill viewfinder in capture options to fill the display with an aspect-preserving crop. Camera2 supplies native sensor rotation/front mirroring; the viewfinder corrects only display rotation, and maps tap-to-focus through the native and view transforms. UVC preserves the webcam’s aspect ratio.
 - Flash selector (supported Camera2 hardware): Off by default; Automatic photo uses the camera's auto-flash AE mode and precapture metering; Automatic video estimates low light using AE exposure time / ISO at recording start and holds the torch state for that clip; Always on uses continuous torch in preview and captures/recording. Flash is disabled in Night mode and not offered for unsupported devices/UVC.
-- Photo/video focus: transparent AF/MF controls for adjustable lenses. Manual focus applies Camera2 lens focus distance (diopters) to preview and capture/recording requests; USB absolute focus is shown as the hardware range percentage. In AF mode, tap the subject to set the camera's supported focus region (with rotation, crop and front-camera mirroring accounted for); tap again to refocus or press AF to return to continuous focus. Focus remains adjustable during regular video recording. Fixed-focus sources, physical cameras without exposed request keys, and the vendor night extension may not expose focus controls. UVC supports global autofocus and absolute manual focus where advertised, but the current library does not provide arbitrary USB spatial AF regions.
+- Photo/video focus: transparent AF/MF controls for adjustable lenses. Manual focus applies Camera2 lens focus distance (diopters) to preview and capture/recording requests; USB absolute focus is shown as the hardware range percentage. In AF mode, tap the subject to set the camera's supported focus region (with rotation, crop and front-camera mirroring accounted for); tap again to refocus or press AF to return to continuous focus. Focus remains adjustable during regular video recording. Fixed-focus sources, cameras without exposed request keys, and the vendor night extension may not expose focus controls. UVC supports global autofocus and absolute manual focus where advertised, but the current library does not provide arbitrary USB spatial AF regions.
 
 ## Gallery and SD card import
 Gallery cards show three recent thumbnails and the file count. Create standard or RAW galleries, rename them, open individual originals, select files by long press, move or delete selected files, filter photos/RAW/video and filter gallery type. Protected galleries hide previews and restrict entry and management. The built-in Camera gallery is the capture destination.
@@ -158,7 +158,7 @@ runner when not needed. Do not run the runner as root.
 
 Once it is online, go to **Actions → Android CI** or **Signed Android release
 (Obtainium) → Run workflow**, select `main` and `cachyos`. For releases,
-enter the desired version, e.g. `v0.1.3` if it has not been published.
+enter the desired version, e.g. `v0.1.4` if it has not been published.
 Existing queued runs retain their original runner; cancel obsolete queued
 releases before starting the same tag manually. The existing signing secrets
 and Obtainium release format are unchanged.
@@ -177,7 +177,7 @@ In **Settings → Secrets and variables → Actions → New repository secret**,
 
 The alternate `ANDROID_SIGNING_KEYSTORE_BASE64`, `ANDROID_SIGNING_STORE_PASSWORD`, `ANDROID_SIGNING_KEY_ALIAS` and `ANDROID_SIGNING_KEY_PASSWORD` conventions are also accepted. Never commit secrets or keystores.
 
-Run **Actions → Signed Android release (Obtainium) → Run workflow** on main with tag `v0.1.3`, push a new semver tag, or bump `release-version.txt` on main for an automatic signed release. The workflow tests/lints, signs, verifies the APK, publishes a universal APK and SHA256SUMS.txt to GitHub Releases. Semantic versions map to monotonic Android version codes. Increment versions for subsequent releases. Add this URL to Obtainium:
+Run **Actions → Signed Android release (Obtainium) → Run workflow** on main with tag `v0.1.4`, push a new semver tag, or bump `release-version.txt` on main for an automatic signed release. The workflow tests/lints, signs, verifies the APK, publishes a universal APK and SHA256SUMS.txt to GitHub Releases. Semantic versions map to monotonic Android version codes. Increment versions for subsequent releases. Add this URL to Obtainium:
 
 https://github.com/lydiaperspective/lyd-cam-mobile
 

@@ -65,7 +65,8 @@ import kotlinx.coroutines.delay
     val permission=rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()){permitted=it}
     var sourceList by remember { mutableStateOf(catalog.discover()) }
     var sourceId by remember { mutableStateOf(prefs.getString("cameraId",null)) }
-    val source=sourceList.firstOrNull{it.id==sourceId} ?: sourceList.firstOrNull()
+    val selectedId=resolveCameraSourceId(sourceId,sourceList.map{it.id})
+    val source=sourceList.firstOrNull{it.id==selectedId}
     var mode by remember { mutableStateOf(CaptureMode.PHOTO) }
     var usbOptions by remember(source?.id,mode){mutableStateOf(emptyList<StreamOption>())}
     var usbRequested by remember(source?.id,mode){mutableStateOf<StreamOption?>(null)}
@@ -125,8 +126,7 @@ import kotlinx.coroutines.delay
                     onDispose {localEngine?.close(); if(engine===localEngine) engine=null}
                 }
                 AndroidView(factory={c ->
-                    // Camera2 configures the preview surface transform using the
-                    // opened camera's metadata, even for routed physical outputs.
+                    // Use metadata from the directly opened Camera2 device.
                     val previewChars=source.cameraId?.let{runCatching{catalog.manager.getCameraCharacteristics(it)}.getOrNull()}
                     CameraViewfinder(c,
                         previewChars?.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0,
@@ -282,7 +282,7 @@ import kotlinx.coroutines.delay
             if(panel=="camera") {
                 TextButton(onClick={sourceList=catalog.discover()}){Icon(Icons.Default.Refresh,null);Text("Refresh cameras")}
                 LazyColumn(Modifier.heightIn(max=420.dp)) {items(sourceList,key={it.id}) { cam ->
-                    ListItem(headlineContent={Text(cam.label)},supportingContent={Text(if(cam.usb!=null) "USB/UVC • manual stream selection" else if(cam.physicalId!=null) "Direct physical lens" else "Android Camera2")},
+                    ListItem(headlineContent={Text(cam.label)},supportingContent={Text(if(cam.usb!=null) "USB/UVC • manual stream selection" else "Android Camera2")},
                         leadingContent={RadioButton(selected=cam.id==source?.id,onClick=null)},
                         modifier=Modifier.clickable {sourceId=cam.id;prefs.edit().putString("cameraId",cam.id).apply();restart++;panel=null})
                 }}

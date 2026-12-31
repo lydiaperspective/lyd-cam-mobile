@@ -59,12 +59,10 @@ class CameraEngine(
     private var stackOrientation = ExifInterface.ORIENTATION_NORMAL
     private val nativeNight = mode == CaptureMode.NIGHT && catalog.extension(source)
     private val characteristics = catalog.characteristics(source)
-    private val logicalCharacteristics = catalog.manager.getCameraCharacteristics(requireNotNull(source.cameraId))
-    private val physicalKeys = if(source.physicalId!=null) logicalCharacteristics.availablePhysicalCameraRequestKeys.orEmpty() else emptyList()
-    private val requestKeys = logicalCharacteristics.availableCaptureRequestKeys.orEmpty()
+    private val requestKeys = characteristics.availableCaptureRequestKeys.orEmpty()
     private val afModes = characteristics.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES) ?: intArrayOf()
     private val minFocus = characteristics.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
-    private fun canControl(key:CaptureRequest.Key<*>)=if(source.physicalId==null)key in requestKeys else key in physicalKeys
+    private fun canControl(key:CaptureRequest.Key<*>)=key in requestKeys
     private val afPreferred = (listOf(if(mode==CaptureMode.VIDEO)CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO else CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE,
         CaptureRequest.CONTROL_AF_MODE_AUTO,CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE,CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO,CaptureRequest.CONTROL_AF_MODE_MACRO)
         .firstOrNull{it in afModes})
@@ -94,18 +92,17 @@ class CameraEngine(
     private fun feedback(value:FocusFeedback){if(value!=lastFeedback){lastFeedback=value;main.post{if(!closed)focusFeedback(value)}}}
     private val previewCallback=object:CameraCaptureSession.CaptureCallback(){
         override fun onCaptureCompleted(session:CameraCaptureSession,request:CaptureRequest,result:TotalCaptureResult){
-            val actual=source.physicalId?.let{result.physicalCameraResults[it]} ?: result
-            cropRegion=actual.get(CaptureResult.SCALER_CROP_REGION)
-            lastExposure=actual.get(CaptureResult.SENSOR_EXPOSURE_TIME)
-            lastIso=actual.get(CaptureResult.SENSOR_SENSITIVITY)
-            val ae=actual.get(CaptureResult.CONTROL_AE_STATE)
+            cropRegion=result.get(CaptureResult.SCALER_CROP_REGION)
+            lastExposure=result.get(CaptureResult.SENSOR_EXPOSURE_TIME)
+            lastIso=result.get(CaptureResult.SENSOR_SENSITIVITY)
+            val ae=result.get(CaptureResult.CONTROL_AE_STATE)
             aeFlashRequired=ae==CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED
             if(pendingAutoPhoto){
                 if(ae==CaptureResult.CONTROL_AE_STATE_PRECAPTURE||ae==CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED)sawPrecapture=true
                 else if(sawPrecapture && ae!=CaptureResult.CONTROL_AE_STATE_SEARCHING)finishAutoPhoto()
             }
             if(focusArea!=null && request.tag==focusCycle) {
-                val state=actual.get(CaptureResult.CONTROL_AF_STATE)
+                val state=result.get(CaptureResult.CONTROL_AF_STATE)
                 when(state){
                     CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED -> feedback(FocusFeedback.FOCUSED)
                     CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED -> feedback(FocusFeedback.FAILED)
@@ -115,11 +112,9 @@ class CameraEngine(
         }
     }
     private fun makeRequest(template:Int):CaptureRequest.Builder =
-        if(source.physicalId!=null)requireNotNull(device).createCaptureRequest(template,setOf(source.physicalId))
-        else requireNotNull(device).createCaptureRequest(template)
+        requireNotNull(device).createCaptureRequest(template)
     private fun <T> focusKey(req:CaptureRequest.Builder,key:CaptureRequest.Key<T>,value:T){
-        if(source.physicalId!=null && key in physicalKeys) req.setPhysicalCameraKey(key,value,source.physicalId)
-        else if(source.physicalId==null && key in requestKeys) req.set(key,value)
+        if(key in requestKeys) req.set(key,value)
     }
     val previewSize = catalog.previewSize(source,mode,option.size)
     private val preview: Surface
@@ -151,9 +146,7 @@ class CameraEngine(
             },handler) } catch(t: Throwable) { failed(t) }
         }
     }
-    private fun output(s: Surface): OutputConfiguration = OutputConfiguration(s).apply {
-        source.physicalId?.let { setPhysicalCameraId(it) }
-    }
+    private fun output(s: Surface): OutputConfiguration = OutputConfiguration(s)
     private fun configure(record: Surface? = null, after: (() -> Unit)? = null) {
         val cam = requireNotNull(device)
         setReady(false)
@@ -228,13 +221,12 @@ class CameraEngine(
         // backwards-compatibility rotate-and-crop transform where supported.
         if(Build.VERSION.SDK_INT>=31 &&
             CaptureRequest.SCALER_ROTATE_AND_CROP in requestKeys &&
-            CaptureRequest.SCALER_ROTATE_AND_CROP_NONE in (logicalCharacteristics.get(CameraCharacteristics.SCALER_AVAILABLE_ROTATE_AND_CROP_MODES)?:intArrayOf())){
+            CaptureRequest.SCALER_ROTATE_AND_CROP_NONE in (characteristics.get(CameraCharacteristics.SCALER_AVAILABLE_ROTATE_AND_CROP_MODES)?:intArrayOf())){
             req.set(CaptureRequest.SCALER_ROTATE_AND_CROP,CaptureRequest.SCALER_ROTATE_AND_CROP_NONE)
         }
-        // A logically selected camera starts at its normal 1x field of view.
-        // Do not force logical zoom on physical-lens sessions.
-        if(source.physicalId==null&&CaptureRequest.CONTROL_ZOOM_RATIO in requestKeys&&
-            logicalCharacteristics.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)?.contains(1f)==true){
+        // Use the selected camera's normal 1x field of view where supported.
+        if(CaptureRequest.CONTROL_ZOOM_RATIO in requestKeys&&
+            characteristics.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)?.contains(1f)==true){
             req.set(CaptureRequest.CONTROL_ZOOM_RATIO,1f)
         }
         if(flashCapabilities.available){

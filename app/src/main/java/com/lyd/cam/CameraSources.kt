@@ -19,7 +19,7 @@ import com.serenegiant.usb.Size as UvcSize
 
 enum class CaptureMode(val label: String) { PHOTO("Photo"), NIGHT("Night"), VIDEO("Video") }
 data class CameraSource(val id: String, val label: String, val cameraId: String? = null,
-                        val physicalId: String? = null, val usb: UsbDevice? = null)
+                        val usb: UsbDevice? = null)
 data class StreamOption(val width: Int, val height: Int, val fps: Int = 0,
                         val format: Int? = null, val range: Range<Int>? = null) {
     val size get() = Size(width,height)
@@ -36,14 +36,11 @@ class CameraCatalog(context: Context) {
     private val usb = context.getSystemService(UsbManager::class.java)
     fun discover(): List<CameraSource> {
         val result = mutableListOf<CameraSource>()
+        // List only camera devices that CameraManager exposes for direct opening.
         val ids = runCatching { manager.cameraIdList.toList() }.getOrDefault(emptyList())
         for(id in ids) runCatching {
             val c = manager.getCameraCharacteristics(id)
             result.add(CameraSource("camera:$id",label(c,id),id))
-            c.physicalCameraIds.sorted().filter { it !in ids }.forEach { p ->
-                val physical = manager.getCameraCharacteristics(p)
-                result.add(CameraSource("camera:$id:$p",label(physical,p)+" · physical (parent $id)",id,p))
-            }
         }
         usb.deviceList.values.filter { d ->
             d.deviceClass == UsbConstants.USB_CLASS_VIDEO || (0 until d.interfaceCount).any { d.getInterface(it).interfaceClass == UsbConstants.USB_CLASS_VIDEO }
@@ -62,8 +59,8 @@ class CameraCatalog(context: Context) {
         val focal = c.get(CC.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull()?.let { " · ${"%.1f".format(it)} mm" } ?: ""
         return "$facing · ID $id$focal"
     }
-    fun characteristics(source: CameraSource): CC = manager.getCameraCharacteristics(source.physicalId ?: requireNotNull(source.cameraId))
-    fun extension(source: CameraSource): Boolean = Build.VERSION.SDK_INT >= 31 && source.physicalId == null && runCatching {
+    fun characteristics(source: CameraSource): CC = manager.getCameraCharacteristics(requireNotNull(source.cameraId))
+    fun extension(source: CameraSource): Boolean = Build.VERSION.SDK_INT >= 31 && source.cameraId != null && runCatching {
         val e = manager.getCameraExtensionCharacteristics(requireNotNull(source.cameraId))
         CameraExtensionCharacteristics.EXTENSION_NIGHT in e.supportedExtensions &&
             e.getExtensionSupportedSizes(CameraExtensionCharacteristics.EXTENSION_NIGHT,ImageFormat.JPEG).isNotEmpty() &&
@@ -72,12 +69,12 @@ class CameraCatalog(context: Context) {
     fun flashCapabilities(source:CameraSource,mode:CaptureMode):FlashCapabilities {
         if(source.cameraId==null||mode==CaptureMode.NIGHT)return FlashCapabilities()
         return runCatching{
-            val logical=manager.getCameraCharacteristics(source.cameraId)
-            val keys=logical.availableCaptureRequestKeys.orEmpty()
-            val flash=logical.get(CC.FLASH_INFO_AVAILABLE)==true &&
+            val camera=characteristics(source)
+            val keys=camera.availableCaptureRequestKeys.orEmpty()
+            val flash=camera.get(CC.FLASH_INFO_AVAILABLE)==true &&
                 android.hardware.camera2.CaptureRequest.FLASH_MODE in keys &&
                 android.hardware.camera2.CaptureRequest.CONTROL_AE_MODE in keys
-            val ae=logical.get(CC.CONTROL_AE_AVAILABLE_MODES)?:intArrayOf()
+            val ae=camera.get(CC.CONTROL_AE_AVAILABLE_MODES)?:intArrayOf()
             FlashCapabilities(flash,flash&&(mode==CaptureMode.VIDEO||android.hardware.camera2.CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH in ae))
         }.getOrDefault(FlashCapabilities())
     }

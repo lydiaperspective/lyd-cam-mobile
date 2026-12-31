@@ -12,8 +12,8 @@ android {
         manifestPlaceholders["appLabel"] = "LYD Cam"
         minSdk = 30
         targetSdk = 35
-        versionCode = providers.gradleProperty("releaseVersionCode").orNull?.toInt() ?: 1003
-        versionName = providers.gradleProperty("releaseVersionName").orNull ?: "0.1.3"
+        versionCode = providers.gradleProperty("releaseVersionCode").orNull?.toInt() ?: 1004
+        versionName = providers.gradleProperty("releaseVersionName").orNull ?: "0.1.4"
     }
     signingConfigs {
         if (System.getenv("ANDROID_KEYSTORE_PATH") != null) {

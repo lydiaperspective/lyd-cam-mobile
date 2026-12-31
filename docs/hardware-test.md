@@ -1,5 +1,5 @@
 # On-device validation
-- Pixel 10: grant camera permission, refresh source list; record all visible IDs and focal lengths. Select each advertised front/rear physical camera and confirm distinct images. Compare supported sizes and actual resulting JPEG dimensions.
+- Pixel 10: grant camera permission, refresh source list; record all visible IDs and focal lengths. Select each directly advertised front/rear Camera2 device. Compare the list to CameraManager.cameraIdList; no extra child physical lens IDs should be listed. Verify a saved old physical lens falls back to its parent. Compare supported sizes and actual resulting JPEG dimensions.
 - Rotate portrait/landscape while previewing and verify preview and saved orientation.
 - Test normal and night photos in bright and low light. Verify vendor night extension vs. four-frame fallback status, quality, capture delay, and failure recovery.
 - Record 1080p/30, and each available 60fps/4K option, with and without mic permission. Confirm resulting MP4 dimensions, frame rate, audio, video playback and short-recording behavior.
@@ -14,7 +14,7 @@
 
 
 ### Viewfinder geometry (v0.1.3)
-- In portrait, select each exposed rear/front logical and physical camera. Point
+- In portrait, select each directly exposed rear/front Camera2 camera. Point
   at text or a rectangular screen. Check that the text is upright, the aspect
   ratio is undistorted, and all four edges of the selected stream are visible
   (black bars are expected when its aspect differs from the display).
